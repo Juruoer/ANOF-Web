@@ -1,0 +1,255 @@
+{
+  "lockVersion": 1,
+  "platform": "linux-x64",
+  "node": {
+    "version": "24.22.1",
+    "npm": "11.19.1",
+    "archive": "node-v24.22.1-linux-x64.tar.xz",
+    "url": "https://nodejs.org/dist/v24.22.1/node-v24.22.1-linux-x64.tar.xz",
+    "sha256": "6c172a9ab6718f7b801fb5a7bd486af2ee5e32758086a04b84fcce2aa77095e6",
+    "checksums": "https://nodejs.org/dist/v24.22.1/SHASUMS256.txt",
+    "license": "MIT AND bundled third-party notices",
+    "licenseSource": "https://github.com/nodejs/node/blob/v24.22.1/LICENSE"
+  },
+  "packages": [
+    {
+      "name": "vite",
+      "version": "8.3.5",
+      "engines": {
+        "node": "^20.19.0 || >=22.12.0"
+      },
+      "license": "MIT",
+      "tarball": "https://registry.npmjs.org/vite/-/vite-8.3.5.tgz",
+      "integrity": "sha512-z1YpjieJ9g0ebTmQpLBv/oq9E3F9EIlOe+7LahW8SrE3LTiG3udBRUXQOlYXP9b+IC2q2phHeVxj9xGlw34OEQ=="
+    },
+    {
+      "name": "typescript",
+      "version": "6.0.3",
+      "engines": {
+        "node": ">=14.17"
+      },
+      "license": "Apache-2.0",
+      "tarball": "https://registry.npmjs.org/typescript/-/typescript-6.0.3.tgz",
+      "integrity": "sha512-y2TvuxSZPDyQakkFRPZHKFm+KKVqIisdg9/CZwm9ftvKXLP8NRWj38/ODjNbr43SsoXqNuAisEf1GdCxqWcdBw=="
+    },
+    {
+      "name": "@playwright/test",
+      "version": "1.64.1",
+      "engines": {
+        "node": ">=20"
+      },
+      "license": "Apache-2.0",
+      "tarball": "https://registry.npmjs.org/@playwright/test/-/test-1.64.1.tgz",
+      "integrity": "sha512-IaYGml/nSOiZWROfPtuIL7neuu9qDOZ3TNvNljUIrhDMxiGTgPjzj/g9p9RxpS2tSepPDRY+UwAaEeiKtUvIAg=="
+    },
+    {
+      "name": "hash-wasm",
+      "version": "4.12.0",
+      "engines": {},
+      "license": "MIT",
+      "tarball": "https://registry.npmjs.org/hash-wasm/-/hash-wasm-4.12.0.tgz",
+      "integrity": "sha512-+/2B2rYLb48I/evdOIhP+K/DD2ca2fgBjp6O+GBEnCDk2e4rpeXIK8GvIyRPjTezgmWn9gmKwkQjjx6BtqDHVQ==",
+      "runtime": true
+    },
+    {
+      "name": "vue",
+      "version": "3.5.45",
+      "license": "MIT",
+      "tarball": "https://registry.npmjs.org/vue/-/vue-3.5.45.tgz",
+      "integrity": "sha512-3cvsib8m9c0vB24+MDKsgcW4+Da4xaBl9Z/5Tbm2pmSIsRPxcil4cdXjXlVsmJ2g64XJo5h+IRd7rsdGT9pZaw==",
+      "runtime": true
+    },
+    {
+      "name": "element-plus",
+      "version": "2.14.7",
+      "license": "MIT",
+      "tarball": "https://registry.npmjs.org/element-plus/-/element-plus-2.14.7.tgz",
+      "integrity": "sha512-lrG7pZyCS+mpCNVpzxxyu5r35+T6V0hzkAeIwn7HA6to772XSTHKuYCZG51OfzlqaxGbNegLxs650zAF1j43gA==",
+      "runtime": true
+    },
+    {
+      "name": "@element-plus/icons-vue",
+      "version": "2.3.2",
+      "license": "MIT",
+      "tarball": "https://registry.npmjs.org/@element-plus/icons-vue/-/icons-vue-2.3.2.tgz",
+      "integrity": "sha512-OzIuTaIfC8QXEPmJvB4Y4kw34rSXdCJzxcD1kFStBvr8bK6X1zQAYDo0CNMjojnfTqRQCJ0I7prlErcoRiET2A==",
+      "runtime": true
+    },
+    {
+      "name": "@vitejs/plugin-vue",
+      "version": "6.0.11",
+      "license": "MIT",
+      "engines": {
+        "node": "^20.19.0 || >=22.12.0"
+      },
+      "tarball": "https://registry.npmjs.org/@vitejs/plugin-vue/-/plugin-vue-6.0.11.tgz",
+      "integrity": "sha512-m48lskIUJGlB6qUiYhDMI8nd2ngeidz2U4nKTjqI13cFMu5rH8JeEILPkDtK9Fk/TjBA2pkj8AlbenqDaKu+ww=="
+    },
+    {
+      "name": "vue-tsc",
+      "version": "3.3.14",
+      "license": "MIT",
+      "engines": {},
+      "tarball": "https://registry.npmjs.org/vue-tsc/-/vue-tsc-3.3.14.tgz",
+      "integrity": "sha512-URAu2H9AuMZMg9GCgnqbaHHHd8pBZRAwNV2e2yYS8VDsoTVXHiOSo663OS6DkEvauQ2yixn5TPFJ9WV9QIspkA=="
+    }
+  ],
+  "browserManifest": "https://github.com/microsoft/playwright/blob/v1.64.1/packages/playwright-core/browsers.json",
+  "browsers": [
+    {
+      "name": "chromium",
+      "revision": "1248",
+      "installByDefault": true,
+      "browserVersion": "156.0.8078.4",
+      "title": "Chrome for Testing"
+    },
+    {
+      "name": "chromium-headless-shell",
+      "revision": "1248",
+      "installByDefault": true,
+      "browserVersion": "156.0.8078.4",
+      "title": "Chrome Headless Shell"
+    },
+    {
+      "name": "firefox",
+      "revision": "1555",
+      "installByDefault": true,
+      "browserVersion": "157.0",
+      "title": "Firefox"
+    },
+    {
+      "name": "ffmpeg",
+      "revision": "1013",
+      "installByDefault": true
+    }
+  ],
+  "securityReview": {
+    "date": "2026-10-27",
+    "sources": [
+      "https://nodejs.org/en/blog/vulnerability/october-2026-security-releases",
+      "https://github.com/vitejs/vite/security/advisories",
+      "https://github.com/microsoft/TypeScript/security/advisories",
+      "https://github.com/microsoft/playwright/security/advisories",
+      "https://ubuntu.com/security/notices/USN-8947-1",
+      "https://ubuntu.com/security/notices/USN-8044-1"
+    ]
+  },
+  "browserLibraries": {
+    "distribution": "Ubuntu 24.04",
+    "prefix": ".tools/browser-libs",
+    "packages": [
+      {
+        "name": "libnss3",
+        "version": "2:3.98-1ubuntu0.3",
+        "url": "https://archive.ubuntu.com/ubuntu/pool/main/n/nss/libnss3_3.98-1ubuntu0.3_amd64.deb",
+        "archive": "libnss3_3.98-1ubuntu0.3_amd64.deb",
+        "sha256": "e11fdf8c09a068d0f0c3fd90ed971253dfed7227cc20d3d487fd615d4771f1bb",
+        "downloadBytes": 1444912,
+        "licenseFile": "usr/share/doc/libnss3/copyright"
+      },
+      {
+        "name": "libnspr4",
+        "version": "2:4.35-1.1build1",
+        "url": "https://archive.ubuntu.com/ubuntu/pool/main/n/nspr/libnspr4_4.35-1.1build1_amd64.deb",
+        "archive": "libnspr4_4.35-1.1build1_amd64.deb",
+        "sha256": "e579e72d091f6c7a13f5a756c31065b15aae5b81840d61b069355aa2283c07b4",
+        "downloadBytes": 117398,
+        "licenseFile": "usr/share/doc/libnspr4/copyright"
+      },
+      {
+        "name": "libasound2t64",
+        "version": "1.2.11-1ubuntu0.3",
+        "url": "https://archive.ubuntu.com/ubuntu/pool/main/a/alsa-lib/libasound2t64_1.2.11-1ubuntu0.3_amd64.deb",
+        "archive": "libasound2t64_1.2.11-1ubuntu0.3_amd64.deb",
+        "sha256": "5d17bfb5683eb99f1be951fe48e1be5bf3c52391913b6b74a8aecf9b4f5e779f",
+        "downloadBytes": 397772,
+        "licenseFile": "usr/share/doc/libasound2t64/copyright"
+      },
+      {
+        "name": "libasound2-data",
+        "version": "1.2.11-1ubuntu0.3",
+        "url": "https://archive.ubuntu.com/ubuntu/pool/main/a/alsa-lib/libasound2-data_1.2.11-1ubuntu0.3_all.deb",
+        "archive": "libasound2-data_1.2.11-1ubuntu0.3_all.deb",
+        "sha256": "0c26896193480d9dbb055e85e8ddfb9c9f34cf19afee340987cd6311e2886fc1",
+        "downloadBytes": 21350,
+        "licenseFile": "usr/share/doc/libasound2-data/copyright"
+      },
+      {
+        "name": "libnss3-tools",
+        "version": "2:3.98-1ubuntu0.3",
+        "url": "https://archive.ubuntu.com/ubuntu/pool/main/n/nss/libnss3-tools_3.98-1ubuntu0.3_amd64.deb",
+        "archive": "libnss3-tools_3.98-1ubuntu0.3_amd64.deb",
+        "sha256": "0bb7919188cb21d3bfba5d45b5aa45848aa61b92ced34ff3f8ecda7b92d788c0",
+        "downloadBytes": 615126,
+        "licenseFile": "usr/share/doc/libnss3-tools/copyright"
+      }
+    ]
+  },
+  "browserArchives": [
+    {
+      "name": "chromium-headless-shell",
+      "revision": "1248",
+      "url": "https://storage.googleapis.com/chrome-for-testing-public/156.0.8078.4/linux64/chrome-headless-shell-linux64.zip",
+      "bytes": 125797539,
+      "upstreamMd5": "743dac7baf99eaa72e221335ea966f07",
+      "sha256": "c3e50596aef52c58f8fda3c6b3411c33d34c88b177b3ed1c2243359fd3b8ba20"
+    }
+  ],
+  "hashWasmReview": {
+    "date": "2026-10-28",
+    "sources": [
+      "https://github.com/Daninet/hash-wasm/blob/v4.12.0/package.json",
+      "https://github.com/Daninet/hash-wasm/security/advisories",
+      "https://github.com/Daninet/hash-wasm/blob/v4.12.0/src/sha256.c"
+    ],
+    "notes": "MIT wrapper; SHA-256 C notice retained. No engines declared. Upstream advisories page had no published advisories; not a guarantee of absence."
+  },
+  "runtimePackages": [
+    "node_modules/@babel/helper-string-parser",
+    "node_modules/@babel/helper-validator-identifier",
+    "node_modules/@babel/parser",
+    "node_modules/@babel/types",
+    "node_modules/@ctrl/tinycolor",
+    "node_modules/@element-plus/icons-vue",
+    "node_modules/@floating-ui/core",
+    "node_modules/@floating-ui/dom",
+    "node_modules/@floating-ui/utils",
+    "node_modules/@jridgewell/sourcemap-codec",
+    "node_modules/@popperjs/core",
+    "node_modules/@types/lodash",
+    "node_modules/@types/lodash-es",
+    "node_modules/@types/web-bluetooth",
+    "node_modules/@vue/compiler-core",
+    "node_modules/@vue/compiler-dom",
+    "node_modules/@vue/compiler-sfc",
+    "node_modules/@vue/compiler-ssr",
+    "node_modules/@vue/reactivity",
+    "node_modules/@vue/runtime-core",
+    "node_modules/@vue/runtime-dom",
+    "node_modules/@vue/server-renderer",
+    "node_modules/@vue/shared",
+    "node_modules/@vueuse/core",
+    "node_modules/@vueuse/metadata",
+    "node_modules/@vueuse/shared",
+    "node_modules/async-validator",
+    "node_modules/csstype",
+    "node_modules/dayjs",
+    "node_modules/element-plus",
+    "node_modules/entities",
+    "node_modules/estree-walker",
+    "node_modules/hash-wasm",
+    "node_modules/lodash",
+    "node_modules/lodash-es",
+    "node_modules/lodash-unified",
+    "node_modules/magic-string",
+    "node_modules/memoize-one",
+    "node_modules/nanoid",
+    "node_modules/normalize-wheel-es",
+    "node_modules/picocolors",
+    "node_modules/postcss",
+    "node_modules/source-map-js",
+    "node_modules/typescript",
+    "node_modules/vue",
+    "node_modules/vue-component-type-helpers"
+  ]
+}

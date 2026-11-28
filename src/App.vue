@@ -1,0 +1,90 @@
+<script setup lang="ts">
+import {notify} from './components/notifications.ts';
+import {onMounted, proxyRefs, ref, shallowRef, watch} from 'vue';
+import Topbar from './layout/Topbar.vue';
+import Sidebar from './layout/Sidebar.vue';
+import Workspace from './layout/Workspace.vue';
+import TransferPanel from './transfer/components/TransferPanel.vue';
+import Dialog from './components/Dialog.vue';
+import {useAppSession} from './composables/useAppSession.ts';
+import {describeFailure} from './api/errors.ts';
+import {navigate} from './router.ts';
+
+const app = location.protocol === 'https:' ? proxyRefs(useAppSession()) : null;
+const workspace = ref<InstanceType<typeof Workspace>>();
+const refreshing = ref(false);
+const logoutVisible = ref(false);
+onMounted(() => {
+    if (!app) notify('请通过配置的同源 HTTPS 入口访问 ANOF。', 'error', true);
+});
+const pendingSearch = shallowRef<{ kind: 'private' | 'public'; query: string } | null>(null);
+
+watch(() => app?.state.epoch, () => {
+    pendingSearch.value = null;
+    logoutVisible.value = false;
+}, {flush: 'sync'});
+
+function search(kind: 'private' | 'public', query: string) {
+    if (!app || app.blocked) return;
+    pendingSearch.value = {kind, query};
+    navigate(`${kind}/files`);
+}
+
+async function refreshPage() {
+    if (!app || app.blocked || refreshing.value) return;
+    const epoch = app.state.epoch;
+    refreshing.value = true;
+    try {
+        await workspace.value?.refresh();
+    } catch (error) {
+        if (app.state.epoch === epoch) notify(describeFailure(error), 'error');
+    } finally {
+        refreshing.value = false;
+    }
+}
+
+async function logout() {
+    logoutVisible.value = false;
+    if (!app) return;
+    try {
+        await app.identity.logout();
+    } catch (error) {
+        notify(describeFailure(error), 'error');
+    }
+}
+</script>
+
+<template>
+  <h1 v-if="!app" id="app-title">ANOF</h1>
+  <template v-else>
+    <div class="desktop-shell"
+         :class="[{ 'anonymous-shell': app.state.phase!=='authenticated' }, 'route-' + (app.route ?? 'unknown')]">
+      <Topbar :key="app.state.epoch" :authenticated="app.state.phase==='authenticated'"
+              :route="app.route ?? 'unknown'"
+              :blocked="app.blocked" :quota="app.quota" @search="search"/>
+      <Sidebar :key="app.state.epoch + '|' + app.route" :authenticated="app.state.phase==='authenticated'"
+               :route="app.route ?? 'unknown'"
+               :refresh-disabled="workspace?.refreshDisabled ?? true" :refreshing="refreshing"
+               @refresh="refreshPage"
+               :administrator="app.state.user?.role==='administrator'" :blocked="app.blocked"
+               @root="workspace?.openRoot()" @logout="logoutVisible=true"/>
+      <Workspace ref="workspace" :app="app" :search="pendingSearch"
+                 @searched="pendingSearch=null" @logout="logoutVisible=true"/>
+      <Dialog v-model="logoutVisible" title="退出登录" confirm-label="确认退出登录" @confirm="logout">
+        <p>退出会停止本地上传并清除本页保留的文件。服务器已接纳的任务和浏览器下载可能继续。</p>
+      </Dialog>
+    </div>
+    <TransferPanel :key="app.state.epoch" :store="app.upload" :gated="app.blocked"/>
+  </template>
+</template>
+
+<style scoped>
+.desktop-shell {
+  height: auto;
+  min-height: 100dvh;
+  display: grid;
+  grid-template-columns: 188px minmax(0, 1fr);
+  grid-template-rows: 76px 1fr;
+  overflow: visible;
+}
+</style>

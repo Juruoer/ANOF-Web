@@ -1,0 +1,13 @@
+.idea
+.codex
+__pycache__/
+AGENTS.md
+/node_modules/
+/dist/
+/.tools/
+/test-results/
+/playwright-report/
+/.env.local
+/.env.*.local
+
+*.tsbuildinfo

@@ -1,0 +1,44 @@
+const routes = [
+    'login', 'register', 'account', 'password', 'capacity', 'transfers', 'upload',
+    'private/files', 'private/trash', 'public/files', 'public/trash',
+    'admin/users', 'admin/invites', 'admin/space',
+] as const;
+
+export type Route = typeof routes[number];
+
+export function parseRoute(hash: string): Route | null {
+    if (hash === '' || hash === '#') return 'account';
+    return routes.find(route => hash === '#/' + route) ?? null;
+}
+
+export function navigate(route: Route): void {
+    if (location.hash !== '#/' + route) location.hash = '#/' + route;
+}
+
+export function driveSection(route: string | null) {
+    switch (route) {
+        case 'private/files':
+            return {kind: 'private', trash: false} as const;
+        case 'public/files':
+            return {kind: 'public', trash: false} as const;
+        case 'private/trash':
+            return {kind: 'private', trash: true} as const;
+        case 'public/trash':
+            return {kind: 'public', trash: true} as const;
+        default:
+            return null;
+    }
+}
+
+export function adminSection(route: string | null) {
+    switch (route) {
+        case 'admin/users':
+            return 'users';
+        case 'admin/invites':
+            return 'invites';
+        case 'admin/space':
+            return 'space';
+        default:
+            return null;
+    }
+}

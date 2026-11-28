@@ -1,0 +1,126 @@
+@import './colors.css';
+
+:root {
+  font-family: Inter, "Noto Sans SC", system-ui, sans-serif;
+  color: var(--anof-light-text-color);
+  background: var(--anof-light-canvas-color);
+  color-scheme: light;
+  line-height: 1.5;
+  --el-color-primary: var(--anof-light-primary-color);
+  --el-border-radius-base: 6px;
+  --surface: var(--anof-light-surface-color);
+  --canvas: var(--anof-light-canvas-color);
+  --text: var(--anof-light-text-color);
+  --muted: var(--anof-light-muted-color);
+  --line: var(--anof-light-line-color);
+  --hover: var(--anof-light-hover-color);
+  --workspace-padding: 28px;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-width: 1100px;
+}
+
+h1, h2, h3, h4, p {
+  margin-top: 0;
+}
+
+h2 {
+  font-size: 24px;
+  font-weight: 650;
+}
+
+h3 {
+  font-size: 17px;
+}
+
+a {
+  color: var(--anof-light-palette-4-color);
+  text-decoration: none;
+}
+
+a:hover {
+  text-decoration: underline;
+}
+
+:focus-visible {
+  outline: 3px solid var(--anof-light-palette-5-color);
+  outline-offset: 3px;
+}
+
+button, input, select {
+  font: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: .6;
+}
+
+button:not([class*="el-"]), input:not([class*="el-"]):not([type=checkbox]), select:not([class*="el-"]) {
+  border: 1px solid var(--anof-light-palette-6-color);
+  border-radius: 6px;
+  background: var(--anof-light-surface-color);
+  color: inherit;
+  padding: 7px 10px;
+}
+
+button:not([class*="el-"]):hover {
+  background: var(--anof-light-palette-7-color);
+}
+
+input[type=checkbox] {
+  width: 17px;
+  height: 17px;
+}
+
+fieldset {
+  min-width: 0;
+  border: 1px solid var(--anof-light-palette-8-color);
+  border-radius: 8px;
+  padding: 16px;
+}
+
+.selection-toolbar {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 8px 0;
+  font-size: 13px;
+}
+
+.selection-toolbar > span {
+  color: var(--anof-light-palette-31-color);
+  font-size: 12px;
+}
+
+.upload-drop {
+  border: 1px dashed var(--line);
+  padding: 24px;
+  text-align: center;
+  color: var(--muted);
+}
+
+.drive form label, .admin form label, .transfers form label {
+  display: grid;
+  gap: 6px;
+  font-size: 14px;
+}
+
+.anof-notification .el-notification__content {
+  white-space: pre-line;
+}
+
+.admin form, .transfers form {
+  max-width: 680px;
+}

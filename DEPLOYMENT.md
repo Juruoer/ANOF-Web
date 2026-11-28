@@ -1,0 +1,109 @@
+# 部署 ANOF-Web
+
+先按 [Web 构建说明](README.md#从源码构建) 生成 `dist/`。如果要把 Web 放在现有 ANOF 服务器上，请看[同机部署](#同机部署)；如果要用另一台服务器提供 Web，请看[分机部署](#分机部署)。两种方式都让浏览器通过同一个 HTTPS 地址访问页面和 API。以下以 nginx 为例。
+
+## 同机部署
+
+如果 ANOF v0.2.0 已部署在这台服务器上，可以让现有的 HTTPS 站点同时提供 Web 页面。开始前，按 [ANOF 的 nginx 配置说明](https://github.com/Juruoer/ANOF/blob/a0d92cffc344f5302c5d45580f5a8ce13ed7ad5f/deploy/README.md#配置-nginx) 配好 API 代理，确认站点域名与 `public_origin` 一致，且浏览器信任站点证书。
+
+把**整个** `dist/` 复制到这台服务器，例如使首页位于 `/srv/anof-web/dist/index.html`，并允许 nginx 工作进程读取该目录。在 nginx 的 `http` 配置中加载发行版提供的 `mime.types`，使 JS 模块、CSS 等按正确类型返回。
+
+将以下片段保存为 `/etc/nginx/snippets/anof-web-static.conf`，供 HTTPS 站点的 `server` 块引用。Web 使用 hash 路由，刷新子页面仍会加载首页；缺失的静态资源应返回 404。
+
+```nginx
+root /srv/anof-web/dist;
+index index.html;
+location / {
+    try_files $uri $uri/ =404;
+    add_header Content-Security-Policy "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; connect-src 'self'; worker-src 'self'; font-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'" always;
+    add_header X-Content-Type-Options nosniff always;
+    add_header Referrer-Policy no-referrer always;
+    add_header Cache-Control no-store always;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+}
+```
+
+示例与 API 站点一样启用 HSTS，使用前请确认域名和 HTTPS 证书可以持续维护。
+
+在已经提供 API 的 HTTPS `server` 块中，将兜底的 `location / { return 404; }` **替换**为下面这一行。保留原有的 API 和健康检查代理、请求头白名单、传输限制与日志设置。
+
+```nginx
+include /etc/nginx/snippets/anof-web-static.conf;
+```
+
+访问站点根路径时 nginx 读取本机的静态文件；访问 `/api/` 时由原有规则转给本机服务。
+
+## 分机部署
+
+如果 ANOF v0.2.0 已部署在服务器 B，希望用另一台服务器 A 提供 Web，请将 `dist/` 部署在 A。用户访问 A，A 提供静态文件并将 API 请求转发给 B。
+
+以下假设公开地址为 `https://drive.example.com`，A 的私网地址为 `10.0.0.10`，B 的私网地址为 `10.0.0.20`。将域名解析到 A，并先确认 A 能通过受控网络到达 B。以下地址、域名、证书和路径都要换成实际值。文件上传和下载也会经过 A。
+
+### B：调整已有的 API 站点
+
+在原 `server` 中用以下片段替换原来的监听、站点名和证书指令。其余 API 配置继续使用上游模板：Host 检查及转给本机服务的 Host 使用公开域名 `drive.example.com`，转发原始 Origin，兜底仍返回 404。B 的证书须覆盖 `api.internal.example.com`。防火墙只允许 A 连接这个监听端口。
+
+```nginx
+listen 10.0.0.20:443 ssl;
+server_name drive.example.com api.internal.example.com;
+ssl_certificate /etc/nginx/tls/backend-fullchain.pem;
+ssl_certificate_key /etc/nginx/tls/backend-key.pem;
+
+set_real_ip_from 10.0.0.10;
+real_ip_header X-Real-IP;
+```
+
+这里需要 nginx 的 HTTP realip 模块。A 覆盖客户端传入的 `X-Real-IP`，B 只信任 A 的连接；B 原有代理规则便可用 `$remote_addr` 传递真实客户端地址，使访问限流能区分用户来源。若经过地址转换，可信地址应填 B 实际看到的专用入口地址。
+
+### A：提供 Web 页面并转发 API
+
+A 的静态文件目录、读取权限、`mime.types` 和 `anof-web-static.conf` 均按[同机部署](#同机部署)配置。在 A 的 nginx `http` 块中加载下面的站点配置。`backend-ca.pem` 需包含可验证 B 证书的 CA。A 用 B 的证书名称校验上游，同时向 B 保留浏览器使用的公开 Host 和 Origin。
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name drive.example.com;
+    if ($http_host != drive.example.com) { return 421; }
+    ssl_certificate /etc/nginx/tls/public-fullchain.pem;
+    ssl_certificate_key /etc/nginx/tls/public-key.pem;
+
+    access_log off;
+    error_log /dev/null crit;
+    client_max_body_size 8m;
+    client_body_timeout 360s;
+    send_timeout 360s;
+    include /etc/nginx/snippets/anof-web-static.conf;
+
+    location ~ ^/(api|health)(/|$) {
+        proxy_pass https://10.0.0.20;
+        proxy_ssl_server_name on;
+        proxy_ssl_name api.internal.example.com;
+        proxy_ssl_trusted_certificate /etc/nginx/tls/backend-ca.pem;
+        proxy_ssl_verify on;
+        proxy_ssl_verify_depth 3;
+
+        proxy_http_version 1.1;
+        proxy_set_header Host drive.example.com;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header Origin $http_origin;
+        proxy_set_header Connection "";
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_next_upstream off;
+        proxy_intercept_errors off;
+        proxy_redirect off;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 360s;
+        proxy_send_timeout 360s;
+    }
+}
+```
+
+A 的示例关闭请求日志，B 延用 API 模板的脱敏日志。自定义配置时，避免记录 Cookie、授权头和含敏感参数的请求地址。保留流式转发、条件请求头、Range 和 Upload-Offset，以支持大文件传输和续传。
+
+## 检查配置
+
+在每台改过配置的机器上运行 `sudo nginx -t`，通过后按该机器的服务管理方式重新加载 nginx。在浏览器打开公开域名，检查首页和静态资源能加载、`/health/ready` 返回就绪信息，再登录、上传一个小文件并下载核对。浏览器开发者工具中，页面和 API 应使用相同的 HTTPS 协议、主机和端口。
+
+现有浏览器回归覆盖同机的私有 HTTPS 代理。分机示例应在实际两台主机上验证证书、代理来源和文件传输。
