@@ -50,7 +50,7 @@ export interface TableOptions<T extends { id: string }> {
     sort?: Sort;
     onSort?: (sort: Sort) => void;
     pagination?: TablePagination;
-    actions: (row: T) => RowAction[];
+    actions?: (row: T) => RowAction[];
     bulk?: { label: string; run: (rows: T[]) => void }[];
 }
 

@@ -1,6 +1,8 @@
 import type {Sort} from '../api/pagination.ts';
 import {ApiError, CONFLICT, describeFailure, RECONCILE} from '../api/errors.ts';
 import {invalid} from '../api/decode.ts';
+import {selectionReport, validateSelection} from '../api/batch.ts';
+import {canEdit} from './protocol.ts';
 import {DriveApi} from './api.ts';
 import type {Node, Space, Trash} from './protocol.ts';
 
@@ -25,7 +27,6 @@ export class DriveStore {
     detail: Trash | null = null;
     nodes: Node[] = [];
     ancestors: Node[] = [];
-    batchResults: { name: string; message: string }[] = [];
     trash: Trash[] = [];
     next: string | null = null;
     cursor: string | undefined;
@@ -51,7 +52,6 @@ export class DriveStore {
         this.spaces = [];
         this.nodes = [];
         this.ancestors = [];
-        this.batchResults = [];
         this.trash = [];
         this.directory = null;
         this.detail = null;
@@ -61,7 +61,6 @@ export class DriveStore {
 
     async go(route: DriveRoute): Promise<void> {
         if (this.writing || !this.#alive) return;
-        this.batchResults = [];
         this.sort = route.kind === 'trash' ? {by: 'deleted_at', order: 'desc'} : {by: 'name', order: 'asc'};
         this.previous = [];
         this.notice = '';
@@ -158,15 +157,16 @@ export class DriveStore {
         }
     }
 
-    async mutate(action: () => Promise<unknown>, reconcile: (() => Promise<unknown>)[], success: string, after: DriveRoute): Promise<void> {
+    async mutate(action: () => Promise<unknown>, reconcile: (() => Promise<unknown>)[], success: string | (() => string), after: DriveRoute): Promise<void> {
         if (this.loading || this.writing || !this.#alive) throw new ApiError('busy');
         this.writing = true;
         this.notice = '';
         this.onChange();
-        let notice = success;
+        let notice = '';
         let destination = after;
         try {
             await action();
+            notice = typeof success === 'string' ? success : success();
         } catch (error) {
             notice = describeFailure(error);
             if (!(error instanceof ApiError) || error.kind !== 'unknown') destination = this.route;
@@ -197,40 +197,55 @@ export class DriveStore {
         }
     }
 
-    async batch(items: Node[], action: (node: Node) => Promise<unknown>): Promise<void> {
-        if (!this.#alive || this.writing || this.loading || !items.length || items.length > 100 ||
-            new Set(items.map(n => n.id)).size !== items.length || items.some(n => !this.nodes.includes(n) || n.parent_id === null)) throw new ApiError('local');
-        const route = this.route;
-        this.writing = true;
-        this.batchResults = [];
-        this.onChange();
-        const results: { name: string; message: string }[] = [];
-        let stopped = false;
-        try {
-            for (const item of items) {
-                if (!this.#alive) return;
-                if (stopped) {
-                    results.push({name: item.name, message: '未发送：身份待核实或前项操作已停止。'});
-                    continue;
-                }
-                try {
-                    await action(item);
-                    results.push({name: item.name, message: '操作已确认。'});
-                } catch (error) {
-                    results.push({name: item.name, message: describeFailure(error)});
-                    if (error instanceof ApiError && ['busy', 'stale', 'cancelled'].includes(error.kind)) stopped = true;
-                }
-            }
-        } finally {
-            if (this.#alive) {
-                await this.#read(route);
-                if (this.#alive) {
-                    this.batchResults = results;
-                    this.writing = false;
-                    this.notice = '批量操作已结束，请逐项核对结果；各项独立执行。';
-                    this.onChange();
-                }
-            }
+    async batchNodes(nodes: Node[], parent?: Node) {
+        validateSelection(nodes, this.nodes);
+        const space = this.spaces.find(s => 'space' in this.route && s.id === this.route.space);
+        if (!space || (parent && (parent.space_id !== space.id || parent.kind !== 'directory'))) throw new ApiError('local');
+        const skipped = new Map<string, string>();
+        for (const node of nodes) {
+            if (!canEdit(node, space, this.api.user)) skipped.set(node.id, '跳过：没有操作权限。');
         }
+        const signal = this.#controller.signal;
+        let report = '';
+        await this.mutate(async () => {
+            report = await selectionReport(nodes, n => n.name, skipped,
+                eligible => parent ? this.api.moveNodes(eligible, parent.id) : this.api.trashNodes(eligible),
+                async node => {
+                    if (parent) {
+                        const current = await this.api.node(node.id, signal);
+                        return current.parent_id === parent.id ? '节点当前位于目标目录。' : '节点当前位于其他目录。';
+                    }
+                    const list = await this.api.trashList(node.space_id, undefined, signal, node.id);
+                    return list.items.length ? '回收站当前可见此节点。' : '回收站当前未查到此节点。';
+                }, signal);
+        }, [], () => report, this.route);
+    }
+
+    async batchTrash(items: Trash[], purge: boolean) {
+        validateSelection(items, this.trash);
+        const signal = this.#controller.signal;
+        let report = '';
+        await this.mutate(async () => {
+            report = await selectionReport(items, t => t.name, new Map(),
+                eligible => purge ? this.api.purgeItems(eligible) : this.api.restoreItems(eligible),
+                async item => {
+                    const observations: string[] = [];
+                    try {
+                        await this.api.trash(item.id, item.space_id, signal);
+                        observations.push('回收站条目仍可见');
+                    } catch (error) {
+                        if (!(error instanceof ApiError && error.status === 404)) throw error;
+                        observations.push('回收站条目当前不可见');
+                    }
+                    try {
+                        const node = await this.api.node(item.root_node_id, signal);
+                        observations.push(`当前父目录 ID：${node.parent_id}`);
+                    } catch (error) {
+                        if (!(error instanceof ApiError && error.status === 404)) throw error;
+                        observations.push('原根节点当前不可见');
+                    }
+                    return observations.join('，') + '。';
+                }, signal);
+        }, [], () => report, this.route);
     }
 }

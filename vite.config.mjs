@@ -1,6 +1,6 @@
 import {readFileSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
-import {defineConfig} from 'vite';
+import {defineConfig, mergeConfig} from 'vite';
 import vue from '@vitejs/plugin-vue';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
@@ -34,13 +34,13 @@ function backendBoundary() {
     };
 }
 
-export default defineConfig({
+export const webConfig = defineConfig({
     root,
     base: '/',
     publicDir: false,
     envDir: false,
     appType: 'mpa',
-    plugins: [vue(), backendBoundary(), {
+    plugins: [vue(), {
         name: 'runtime-notices', generateBundle() {
             this.emitFile({
                 type: 'asset',
@@ -76,3 +76,5 @@ export default defineConfig({
         modulePreload: {polyfill: false},
     },
 });
+
+export default mergeConfig(webConfig, {plugins: [backendBoundary()]});

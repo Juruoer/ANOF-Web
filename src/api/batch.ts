@@ -1,35 +1,121 @@
+import type {ApiClient} from './client.ts';
+import {id, invalid, keys, object} from './decode.ts';
 import {ApiError, describeFailure} from './errors.ts';
 
-export class BatchSkip extends Error {
+type Receipt = {id: string; outcome: 'SUCCEEDED'} |
+    {id: string; outcome: 'UNKNOWN' | 'NOT_EXECUTED' | 'REJECTED'; code: string};
+
+export function validateSelection<T extends {id: string}>(items: readonly T[], page: readonly T[]) {
+    if (!items.length || items.length > 100 || new Set(items.map(item => item.id)).size !== items.length ||
+        items.some(item => !page.includes(item))) throw new ApiError('local');
 }
 
-export interface BatchResult {
-    name: string;
-    message: string
-}
-
-export async function runBatch<T extends {
-    id: string
-}>(items: readonly T[], name: (item: T) => string, action: (item: T) => Promise<unknown>, alive: () => boolean = () => true): Promise<BatchResult[]> {
-    if (!items.length || items.length > 100 || new Set(items.map(i => i.id)).size !== items.length) throw new ApiError('local');
-    const results: BatchResult[] = [];
-    let stopped = false;
-    for (const item of items) {
-        if (!alive()) break;
-        if (stopped) {
-            results.push({name: name(item), message: '跳过：身份或操作状态待核实。'});
-            continue;
-        }
+// The wire decoder has already verified the IDs, count and order of all receipts.
+export async function selectionReport<T extends {id: string}>(
+    rows: readonly T[], name: (row: T) => string, skipped: ReadonlyMap<string, string>,
+    send: (eligible: T[]) => Promise<readonly Receipt[]>, inspect: (row: T) => Promise<string>, signal: AbortSignal
+): Promise<string> {
+    signal.throwIfAborted();
+    const eligible = rows.filter(row => !skipped.has(row.id));
+    const messages = new Map(skipped);
+    const labels = rows.map(name);
+    let receipts: readonly Receipt[] = [];
+    if (eligible.length) {
         try {
-            await action(item);
-            results.push({name: name(item), message: '操作已确认。'});
+            receipts = await send(eligible);
         } catch (error) {
-            results.push({
-                name: name(item),
-                message: error instanceof BatchSkip ? error.message : describeFailure(error)
-            });
-            if (error instanceof ApiError && (['busy', 'stale', 'cancelled'].includes(error.kind) || error.status === 401)) stopped = true;
+            if (error instanceof ApiError && error.kind === 'unknown') {
+                receipts = eligible.map(row => ({id: row.id, outcome: 'UNKNOWN', code: 'COMMIT_OUTCOME_UNKNOWN'}));
+            } else {
+                const prefix = error instanceof ApiError && error.kind === 'rejected' ? '整批被拒绝：' : '未发送：';
+                for (const row of eligible) messages.set(row.id, prefix + describeFailure(error));
+            }
         }
     }
-    return results;
+    for (const [index, receipt] of receipts.entries()) {
+        signal.throwIfAborted();
+        let message: string;
+        switch (receipt.outcome) {
+            case 'SUCCEEDED': message = '操作已确认。'; break;
+            case 'REJECTED':
+                message = `已拒绝（${receipt.code}）：${describeFailure(new ApiError('rejected', 0, receipt.code))}`;
+                break;
+            case 'NOT_EXECUTED': message = `未执行：${stopReasons[receipt.code] ?? receipt.code}。`; break;
+            case 'UNKNOWN':
+                try {
+                    message = '操作结果未知。' + await inspect(eligible[index]!);
+                } catch {
+                    message = '操作结果未知。当前状态也未能核实。';
+                }
+                break;
+        }
+        messages.set(receipt.id, message);
+    }
+    signal.throwIfAborted();
+    return rows.map((row, i) => {
+        const label = labels[i]!;
+        const display = labels.indexOf(label) === labels.lastIndexOf(label) ? label : `${label}（${row.id}）`;
+        return `${display}：${messages.get(row.id)}`;
+    }).join('\n');
+}
+
+const rejectedCodes = new Set([
+    'INVALID_ARGUMENT', 'INVALID_NAME', 'UNAUTHENTICATED', 'FORBIDDEN', 'PRECONDITION_FAILED',
+    'NOT_FOUND', 'PARENT_NOT_DIRECTORY', 'DEPTH_LIMIT_EXCEEDED', 'NAME_CONFLICT', 'QUOTA_EXCEEDED',
+    'CONCURRENT_MODIFICATION', 'CROSS_SPACE_MOVE', 'DIRECTORY_CYCLE', 'TREE_LIMIT_EXCEEDED',
+    'NODE_LIMIT_REACHED', 'RESTORE_TARGET_UNAVAILABLE', 'STORAGE_FULL', 'TEMPORARILY_UNAVAILABLE',
+    'INTEGRITY_ERROR', 'INTERNAL_ERROR', 'QUERY_LIMIT_EXCEEDED'
+]);
+const stopReasons: Record<string, string> = {
+    AUTHORIZATION_CHANGED: '权限发生变化', BUDGET_EXCEEDED: '执行预算已用尽',
+    SERVICE_UNAVAILABLE: '服务暂不可用', COMMIT_OUTCOME_UNKNOWN: '前项提交结果未知'
+};
+
+export function plainSuccess(row: Record<string, unknown>) {
+    keys(row, ['id', 'outcome']);
+    return {};
+}
+
+export function postBatch<K extends string, T extends object>(
+    client: ApiClient, path: string, targetKey: K, items: ReadonlyArray<Record<K, string>>,
+    success: (row: Record<string, unknown>, target: string, index: number) => T,
+    fields: {parent_id?: string; current_password?: string} = {}
+) {
+    if (!items.length || items.length > 100) throw new ApiError('local');
+    const targets = items.map(item => id(item[targetKey]));
+    if (new Set(targets).size !== targets.length) throw new ApiError('local');
+    return client.request(path, {
+        method: 'POST', status: 200, responseLimit: 65536, body: {...fields, items},
+        decode: value => {
+            const reply = object(value);
+            keys(reply, ['items']);
+            if (!Array.isArray(reply.items) || reply.items.length !== targets.length) return invalid();
+            let stopped = false;
+            return reply.items.map((item: unknown, index: number) => {
+                const row = object(item), target = targets[index]!;
+                if (row.id !== target || (stopped && row.outcome !== 'NOT_EXECUTED')) return invalid();
+                if (row.outcome === 'SUCCEEDED') {
+                    return {id: target, outcome: row.outcome, ...success(row, target, index)} as const;
+                }
+                keys(row, ['id', 'outcome', 'code']);
+                const {outcome, code} = row;
+                if (typeof code !== 'string') return invalid();
+                switch (outcome) {
+                    case 'REJECTED':
+                        if (!rejectedCodes.has(code)) return invalid();
+                        break;
+                    case 'UNKNOWN':
+                        if (code !== 'COMMIT_OUTCOME_UNKNOWN') return invalid();
+                        stopped = true;
+                        break;
+                    case 'NOT_EXECUTED':
+                        if (!Object.hasOwn(stopReasons, code)) return invalid();
+                        stopped = true;
+                        break;
+                    default: return invalid();
+                }
+                return {id: target, outcome, code} as const;
+            });
+        }
+    });
 }

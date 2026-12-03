@@ -34,7 +34,10 @@ test('user batch disable rejects administrator and reports each selected account
  const inviteSecret=await page.evaluate(async()=>{const headers={'Content-Type':'application/json','X-ANOF-Request':'1'};const invite=await(await fetch('/api/v1/admin/invites',{method:'POST',headers,body:'{}'})).json();const response=await fetch('/api/v1/auth/register',{method:'POST',headers,body:JSON.stringify({login:'batch_member',display_name:'Batch Member',password:'batch-password-123',invite_token:invite.token,credential_mode:'cookie'})});if(!response.ok)throw Error('Registration fixture failed');return invite.token;});
  site.secrets.push('batch-password-123',inviteSecret);await page.locator('.sidebar .el-sub-menu__title').click();
   await page.getByRole('menuitem',{name:'用户管理',exact:true}).click();
- const table=page.locator('.admin .el-table');await expect(table.locator('.el-table__body-wrapper tr')).toHaveCount(2);await table.locator('.el-table__header-wrapper').getByRole('checkbox').check();await page.getByRole('button',{name:'禁用所选用户'}).click();await page.getByRole('button',{name:'确认禁用用户',exact:true}).click();
+ const table=page.locator('.admin .el-table');await expect(table.locator('.el-table__body-wrapper tr')).toHaveCount(2);await table.locator('.el-table__header-wrapper').getByRole('checkbox').check();await page.getByRole('button',{name:'禁用所选用户'}).click();
+ const disabled=page.waitForResponse(r=>r.url().endsWith('/admin/users/batch/disable'));
+ await page.getByRole('button',{name:'确认禁用用户',exact:true}).click();
+ expect((await (await disabled).json()).items.map(i=>i.outcome)).toEqual(['SUCCEEDED']);
  await expect(page.locator('.el-notification').last()).toContainText('无法禁用管理员');await expect(table.locator('.el-table__body-wrapper tr').filter({hasText:'batch_member'})).toContainText('已禁用');await expect(table.locator('.el-table__body-wrapper tr').filter({hasText:'administrator'})).toContainText('已启用');
 });
 

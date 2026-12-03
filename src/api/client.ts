@@ -12,19 +12,20 @@ export interface RequestOptions<T> {
     rawBody?: Blob;
     uploadOffset?: string;
     timeoutMs?: number;
+    responseLimit?: 65536 | 131072;
     decode: Decoder<T>;
     signal?: AbortSignal;
     identity?: boolean;
     identityCheck?: boolean;
 }
 
-export async function readJson(response: Response, signal: AbortSignal): Promise<unknown> {
+export async function readJson(response: Response, signal: AbortSignal, limit = MAX_RESPONSE_BYTES): Promise<unknown> {
     if (!/^application\/json(?:\s*;\s*charset\s*=\s*"?utf-8"?)?$/iu.test(response.headers.get('content-type') ?? '')) return invalid();
     const declared = response.headers.get('content-length');
-    if (declared !== null && (!/^[0-9]+$/u.test(declared) || BigInt(declared) > BigInt(MAX_RESPONSE_BYTES))) return invalid();
+    if (declared !== null && (!/^[0-9]+$/u.test(declared) || BigInt(declared) > BigInt(limit))) return invalid();
     if (!response.body) return invalid();
     const reader = response.body.getReader();
-    const bytes = new Uint8Array(MAX_RESPONSE_BYTES);
+    const bytes = new Uint8Array(limit);
     let size = 0;
     const abort = () => {
         void reader.cancel().catch(() => {
@@ -37,7 +38,7 @@ export async function readJson(response: Response, signal: AbortSignal): Promise
             const part = await reader.read();
             signal.throwIfAborted();
             if (part.done) break;
-            if (part.value.byteLength > MAX_RESPONSE_BYTES - size) return invalid();
+            if (part.value.byteLength > limit - size) return invalid();
             bytes.set(part.value, size);
             size += part.value.byteLength;
         }
@@ -156,7 +157,7 @@ export class ApiClient {
                     if (response.status === 401 && options.identity !== false && epoch === this.#epoch) this.onUnauthenticated();
                     throw new ApiError('rejected', response.status);
                 }
-                const raw = object(await readJson(response, controller.signal));
+                const raw = object(await readJson(response, controller.signal, options.responseLimit));
                 const error = object(raw.error);
                 const code = text(error.code, 80, 1);
                 text(error.message, 4096);
@@ -168,7 +169,7 @@ export class ApiClient {
                 throw new ApiError(writing && (response.status >= 500 || code === 'COMMIT_OUTCOME_UNKNOWN') ? 'unknown' : 'rejected', response.status, code);
             }
             if (!(typeof options.status === 'number' ? [options.status] : options.status).includes(response.status)) return invalid();
-            const value: unknown = response.status === 204 || method === 'HEAD' ? undefined : await readJson(response, controller.signal);
+            const value: unknown = response.status === 204 || method === 'HEAD' ? undefined : await readJson(response, controller.signal, options.responseLimit);
             if (epoch !== this.#epoch) throw new ApiError(writing ? 'unknown' : 'stale');
             controller.signal.throwIfAborted();
             return options.decode(value, response.headers, response.status);

@@ -117,6 +117,12 @@ form.upload-fields {
   max-width: 680px;
 }
 
+.upload-fields > label {
+  display: grid;
+  gap: 6px;
+  font-size: 14px;
+}
+
 .upload-file-list {
   max-height: 240px;
   overflow: auto;

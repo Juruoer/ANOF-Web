@@ -1,3 +1,4 @@
+import {deletionFailure} from './deletion.ts';
 import {AuthApi} from './api.ts';
 import {ApiClient} from '../api/client.ts';
 import {ApiError, CONFLICT, describeFailure, RECONCILE} from '../api/errors.ts';
@@ -215,7 +216,7 @@ export class IdentityStore {
             try {
                 await this.#auth.register(login, displayName, password, invite);
                 if (generation !== this.#generation) return;
-                this.#publish({notice: '注册成功，请使用新账户登录。注册不会自动登录。'});
+                this.#publish({notice: '注册成功！'});
             } catch (error) {
                 if (generation !== this.#generation) return;
                 this.#publish({notice: describeFailure(error) + (error instanceof ApiError && error.kind === 'unknown' ? ' 请通过登录核对账户是否已创建，或请管理员核对；不要重复消耗邀请。' : '')});
@@ -241,17 +242,19 @@ export class IdentityStore {
         });
     }
 
-    async updateName(name: string): Promise<void> {
+    async updateName(name: string): Promise<boolean> {
         validateDisplayName(name);
         const before = this.#state.user;
         if (!before || this.#state.verification !== 'verified') throw new ApiError('busy');
         const generation = this.#generation;
+        let confirmed = false;
         await this.#mutation(async () => {
             try {
                 const result = await this.#auth.updateName(name, before.etag);
                 if (generation !== this.#generation) return;
                 if (result.id !== before.id) throw new ApiError('unknown');
                 await this.#readIdentity(before.id);
+                confirmed = true;
                 this.#publish({notice: '显示名称已更新。'});
             } catch (error) {
                 if (generation !== this.#generation) return;
@@ -259,6 +262,31 @@ export class IdentityStore {
                     await this.#readIdentity(before.id);
                     this.#publish({notice: error.status === 412 ? CONFLICT : RECONCILE});
                 } else this.#publish({notice: describeFailure(error)});
+            }
+        });
+        return confirmed;
+    }
+
+    async deleteAccount(password: string): Promise<void> {
+        validatePassword(password);
+        const before = this.#state.user;
+        if (!before || before.role !== 'member' || this.#state.verification !== 'verified') throw new ApiError('busy');
+        const generation = this.#generation, epoch = this.#state.epoch;
+        await this.#mutation(async () => {
+            try {
+                await this.api.waitForMutation();
+                if (generation !== this.#generation) return;
+                await this.#auth.deleteAccount(before, password);
+                if (epoch !== this.#state.epoch) return;
+                this.#blockAutomaticRefresh = true;
+                this.invalidate('注销申请已受理。');
+            } catch (error) {
+                if (epoch !== this.#state.epoch) return;
+                if (error instanceof ApiError && (error.kind === 'unknown' || error.status === 412)) {
+                    const notice = error.kind === 'unknown' ? '注销结果未确认，请联系管理员核对注销任务。' : CONFLICT;
+                    await this.#readIdentity();
+                    if (this.#state.user?.id === before.id || this.#state.phase === 'anonymous') this.#publish({notice});
+                } else if (generation === this.#generation) this.#publish({notice: deletionFailure(error)});
             }
         });
     }

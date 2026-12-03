@@ -4,7 +4,7 @@
 
 ## 同机部署
 
-如果 ANOF v0.2.0 已部署在这台服务器上，可以让现有的 HTTPS 站点同时提供 Web 页面。开始前，按 [ANOF 的 nginx 配置说明](https://github.com/Juruoer/ANOF/blob/a0d92cffc344f5302c5d45580f5a8ce13ed7ad5f/deploy/README.md#配置-nginx) 配好 API 代理，确认站点域名与 `public_origin` 一致，且浏览器信任站点证书。
+如果 README 所列版本的 ANOF 已部署在这台服务器上，可以让现有的 HTTPS 站点同时提供 Web 页面。开始前，按 [ANOF 的 nginx 配置说明](https://github.com/Juruoer/ANOF/blob/e1f5ff3f7ec4b3631c992ecb4d12d658b134bf3e/deploy/README.md#配置-nginx) 配好 API 代理，确认站点域名与 `public_origin` 一致，且浏览器信任站点证书。
 
 把**整个** `dist/` 复制到这台服务器，例如使首页位于 `/srv/anof-web/dist/index.html`，并允许 nginx 工作进程读取该目录。在 nginx 的 `http` 配置中加载发行版提供的 `mime.types`，使 JS 模块、CSS 等按正确类型返回。
 
@@ -35,7 +35,7 @@ include /etc/nginx/snippets/anof-web-static.conf;
 
 ## 分机部署
 
-如果 ANOF v0.2.0 已部署在服务器 B，希望用另一台服务器 A 提供 Web，请将 `dist/` 部署在 A。用户访问 A，A 提供静态文件并将 API 请求转发给 B。
+如果 README 所列版本的 ANOF 已部署在服务器 B，希望用另一台服务器 A 提供 Web，请将 `dist/` 部署在 A。用户访问 A，A 提供静态文件并将 API 请求转发给 B。
 
 以下假设公开地址为 `https://drive.example.com`，A 的私网地址为 `10.0.0.10`，B 的私网地址为 `10.0.0.20`。将域名解析到 A，并先确认 A 能通过受控网络到达 B。以下地址、域名、证书和路径都要换成实际值。文件上传和下载也会经过 A。
 

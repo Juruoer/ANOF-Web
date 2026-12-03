@@ -146,25 +146,48 @@ test('late writes after identity destruction do not trigger reconciliation or re
 });
 
 test('batch operations preserve individual unknown outcomes and reject duplicate or foreign selections',async()=>{
- const {ApiError}=await import('../../src/api/errors.ts');
  const second={...child,id:uuid(90),name:'second'};
- const api={spaces:async()=>spaceList.items,node:async()=>root,children:async()=>({items:[child,second],next_cursor:null})};
+ const writes=[],checks=[];
+ const api={user,spaces:async()=>spaceList.items,node:async()=>root,children:async()=>({items:[child,second],next_cursor:null}),
+   trashNodes:async nodes=>{writes.push(nodes);return [{id:child.id,outcome:'SUCCEEDED'},{id:second.id,outcome:'UNKNOWN'}];},
+   trashList:async (_space,_cursor,_signal,id)=>{checks.push(id);return {items:[]};}};
  const store=new DriveStore(api);await store.go(directoryRoute);
- await assert.rejects(store.batch([child,child],async()=>{}));
- await assert.rejects(store.batch([root],async()=>{}));
- let calls=0;
- await store.batch([...store.nodes],async item=>{calls++;if(item.id===second.id)throw new ApiError('unknown');});
- assert.equal(calls,2);assert.equal(store.batchResults.length,2);assert.match(store.batchResults[0].message,/已确认/u);assert.match(store.batchResults[1].message,/结果未知/u);
- await store.go(directoryRoute);assert.equal(store.batchResults.length,0);
+ await assert.rejects(store.batchNodes([child,child]));
+ await assert.rejects(store.batchNodes([root]));
+ await store.batchNodes([...store.nodes]);
+ assert.deepEqual(writes,[[child,second]]);assert.deepEqual(checks,[second.id]);
+ assert.match(store.notice,/操作已确认/);assert.match(store.notice,/second：操作结果未知/);
+ await store.go(directoryRoute);assert.equal(store.notice,'');
 });
 
-test('batch admission loss stops remaining writes and directory ancestors reject cycles',async()=>{
+test('batch admission loss stops writes and directory ancestors reject cycles',async()=>{
  const {ApiError}=await import('../../src/api/errors.ts');
  const second={...child,id:uuid(91),name:'second'};
- const api={spaces:async()=>spaceList.items,node:async()=>root,children:async()=>({items:[child,second],next_cursor:null})};
- const store=new DriveStore(api);await store.go(directoryRoute);let calls=0;
- await store.batch([...store.nodes],async()=>{calls++;throw new ApiError('busy');});
- assert.equal(calls,1);assert.match(store.batchResults[1].message,/未发送/u);
+ let calls=0;
+ const api={user,spaces:async()=>spaceList.items,node:async()=>root,children:async()=>({items:[child,second],next_cursor:null}),
+   moveNodes:async()=>{calls++;throw new ApiError('busy');}};
+ const store=new DriveStore(api);await store.go(directoryRoute);
+ await store.batchNodes([...store.nodes],root);
+ assert.equal(calls,1);assert.match(store.notice,/second：未发送/u);
  let reads=0;api.node=async()=>{reads++;return {...child,parent_id:child.id};};
  await store.go({kind:'directory',space:root.space_id,node:child.id});assert.equal(store.error,true);assert.equal(reads,1);
+});
+
+test('batch purge and restore keep lost replies unknown even when both resources disappear', async () => {
+    const {ApiError} = await import('../../src/api/errors.ts');
+    for (const purge of [true, false]) {
+        const writes = [], checks = [];
+        const store = new DriveStore({
+            spaces: async () => spaceList.items,
+            trashList: async () => ({items: writes.length ? [] : [entry], next_cursor: null}),
+            [purge ? 'purgeItems' : 'restoreItems']: async items => {writes.push(items); throw new ApiError('unknown');},
+            trash: async id => {checks.push(id); throw new ApiError('rejected', 404);},
+            node: async id => {checks.push(id); throw new ApiError('rejected', 404);}
+        });
+        await store.go({kind:'trash', space:entry.space_id});
+        await store.batchTrash([entry], purge);
+        assert.deepEqual(writes, [[entry]]);
+        assert.deepEqual(checks, [entry.id, entry.root_node_id]);
+        assert.match(store.notice, /操作结果未知。回收站条目当前不可见，原根节点当前不可见/);
+    }
 });

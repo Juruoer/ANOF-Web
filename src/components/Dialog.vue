@@ -24,11 +24,13 @@ const formId = 'dialog-' + crypto.randomUUID();
       <slot/>
     </form>
     <template #footer>
-      <ElButton :disabled="busy" @click="visible=false">{{ cancelLabel }}</ElButton>
-      <ElButton native-type="submit" :form="formId" type="primary" :disabled="busy || confirmDisabled">{{
+      <slot name="footer">
+        <ElButton :disabled="busy" @click="visible=false">{{ cancelLabel }}</ElButton>
+        <ElButton native-type="submit" :form="formId" type="primary" :disabled="busy || confirmDisabled">{{
           confirmLabel
         }}
-      </ElButton>
+        </ElButton>
+      </slot>
     </template>
   </ElDialog>
 </template>

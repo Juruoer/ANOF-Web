@@ -317,3 +317,41 @@ test('panel pause and explicit cancellation preserve server responsibility and r
  await page.evaluate(()=>{window.Worker=class{postMessage(){} terminate(){}};});await open(page);await target(page);await enqueue(page,'queued-only.txt',Buffer.from('queued'));
  await expect(floating).toHaveCount(0);await expect(row(page,'queued-only.txt')).toHaveCount(0);expect(deletes).toBe(1);
 });
+
+test('self deletion releases a retained upload and revokes two independent member sessions',async({page,site})=>{
+ await login(page,site.origin);
+ const token=(await api(page,'/api/v1/admin/invites','POST',{max_uses:1})).body.token;
+ const password='member-deletion-fixture';
+ site.secrets.push(token,password);
+ const member=(await api(page,'/api/v1/auth/register','POST',{login:'self_delete',display_name:'Self delete',password,invite_token:token,credential_mode:'cookie'})).body;
+ const first=await (await site.context()).newPage(), second=await (await site.context()).newPage();
+ await login(first,site.origin,'self_delete',password);
+ await login(second,site.origin,'self_delete',password);
+ // Registration and two logins use this member's authentication burst. One token refills in 12 seconds.
+ const nextVerification = Date.now() + 12_100;
+ await first.route('**/api/v1/uploads/*',async route=>{
+   if(route.request().method()==='PATCH') await route.abort('failed'); else await route.continue();
+ });
+ await open(first);await target(first);await enqueue(first,'delete-pending.txt',Buffer.from('pending'));
+ await expect(notice(first,'操作结果未知')).toBeVisible();
+ await first.getByRole('menuitem',{name:'个人中心',exact:true}).click();
+ const writes=[], statuses=[];
+ first.on('response',r=>{if(r.url().endsWith('/users/me/deletion'))statuses.push(r.status());});
+ first.on('request',r=>{if(!['GET','HEAD'].includes(r.method()))writes.push(new URL(r.url()).pathname);});
+ await first.getByRole('button',{name:'永久注销账户',exact:true}).click();
+ const confirm=first.getByRole('dialog',{name:'永久注销账户'});
+ await confirm.getByLabel('当前密码',{exact:true}).fill(password);
+ await new Promise(resolve => setTimeout(resolve, Math.max(0, nextVerification - Date.now())));
+ await confirm.getByRole('button',{name:'确认注销'}).click();
+ try { await expect(first).toHaveURL(site.origin+'/#/login'); }
+ catch(error) {
+   test.info().annotations.push({type:'safe-failure',description:'Self deletion diagnostic: writes='+writes.length+'; statuses='+statuses.join(',')+'; route='+new URL(first.url()).hash});
+   throw error;
+ }
+ await expect(first.locator('.upload-panel')).toHaveCount(0);
+ expect((await api(second,'/api/v1/users/me')).status).toBe(401);
+ await second.reload();
+ await expect(second.getByRole('heading',{name:'登录',exact:true})).toBeVisible();
+ expect((await api(page,'/api/v1/admin/user-deletions')).body.items.some(t=>t.user_id===member.id)).toBe(true);
+ expect(writes).toEqual(['/api/v1/users/me/deletion']);
+});

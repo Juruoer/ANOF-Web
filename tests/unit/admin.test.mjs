@@ -156,3 +156,39 @@ test('a late admin read cannot repopulate state after logout', async () => {
   const pending = store.go({ kind: 'users' }); store.destroy(); release({ items: [profile], next_cursor: null }); await pending;
   assert.deepEqual(store.users, []); assert.equal(store.detail, null);
 });
+
+test('batch disable reads eligible profiles and reconciles an unknown write without including skipped users', async () => {
+    const rows = [profile, {...profile, id: OTHER, enabled: false}, {...administrator, id: SPACE}];
+    const reads = [], writes = [];
+    const store = new AdminStore({
+        users: async () => ({items: rows, next_cursor: null}),
+        user: async id => {reads.push(id); return {...info, etag: tag};},
+        disableUsers: async targets => {writes.push(targets); throw new ApiError('unknown');}
+    });
+    await store.go({kind: 'users'});
+    await store.disableSelected(rows);
+    assert.deepEqual(reads, [ID, ID]);
+    assert.deepEqual(writes, [[{...info, etag: tag}]]);
+    assert.match(store.notice, /操作结果未知。账户当前已启用/);
+    assert.match(store.notice, /用户已禁用/);
+    assert.match(store.notice, /无法禁用管理员/);
+});
+
+test('batch revocation reconciles unknown invites against one page and preserves locally skipped rows', async () => {
+    const revoked = {...invitation, id: SPACE, revoked_at: profile.updated_at};
+    const active = {...invitation, id: ID};
+    const rows = [invitation, active, revoked];
+    let reads = 0;
+    const writes = [];
+    const store = new AdminStore({
+        invites: async () => ({items: ++reads === 1 ? rows : [revoked, active], next_cursor: null, as_of: profile.updated_at}),
+        revokeInvites: async ids => {writes.push(ids); throw new ApiError('unknown');}
+    });
+    await store.go({kind: 'invites'});
+    await store.revokeSelected(rows);
+    assert.deepEqual(writes, [[OTHER, ID]]);
+    assert.equal(reads, 3); // Original page, shared reconciliation read, refreshed list.
+    assert.match(store.notice, /结果未知。当前页未查到该邀请/);
+    assert.match(store.notice, /结果未知。当前邀请尚未撤销/);
+    assert.match(store.notice, /跳过：已撤销/);
+});

@@ -111,16 +111,6 @@ fieldset {
   color: var(--muted);
 }
 
-.drive form label, .admin form label, .transfers form label {
-  display: grid;
-  gap: 6px;
-  font-size: 14px;
-}
-
 .anof-notification .el-notification__content {
   white-space: pre-line;
-}
-
-.admin form, .transfers form {
-  max-width: 680px;
 }

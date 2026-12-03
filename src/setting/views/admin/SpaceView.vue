@@ -1,13 +1,21 @@
 <script lang="ts" setup>
-import {computed} from 'vue';
+import {computed, ref} from 'vue';
 import {ElButton} from 'element-plus';
 import type {ManagedQuota, Storage} from '../../protocol.ts';
 import {committedUsage} from '../../protocol.ts';
 import {formatBytes} from '../../../components/quantity.ts';
 import {dateText} from '../../../components/table.ts';
 
-const props = defineProps<{ quota: ManagedQuota; storage: Storage }>();
-const emit = defineEmits<{ quota: []; budget: [] }>();
+import LimitsDialog from '../../components/LimitsDialog.vue';
+import type {AdminPageContext} from '../../page.ts';
+
+const props = defineProps<{ context: AdminPageContext; quota: ManagedQuota; storage: Storage }>();
+const budget = ref(false);
+async function saveBudget(values: string[]) {
+    const store = props.context.s.value;
+    await store.run(() => store.api.setStorage(props.storage, values[0]!), '内容预算已更新。');
+    budget.value = false;
+}
 const storageFacts = computed(() => {
     const v = props.storage;
     return [
@@ -35,7 +43,7 @@ const storageFacts = computed(() => {
       <dd>{{ formatBytes(value.bytes) }} / {{ value.nodes }} 个节点</dd>
     </template>
   </dl>
-  <ElButton @click="emit('quota')">修改配额</ElButton>
+  <ElButton @click="context.editQuota('公共空间配额', quota)">修改配额</ElButton>
   <h3 class="budget">实例存储预算</h3>
   <dl>
     <template v-for="fact in storageFacts" :key="fact[0]">
@@ -43,7 +51,9 @@ const storageFacts = computed(() => {
       <dd>{{ fact[1] }}</dd>
     </template>
   </dl>
-  <ElButton @click="emit('budget')">修改内容预算</ElButton>
+  <ElButton @click="budget=true">修改内容预算</ElButton>
+  <LimitsDialog v-if="budget" title="修改内容预算" :fields="[['内容预算（字节）',storage.content_budget_bytes]]"
+                :save="saveBudget" @close="budget=false"/>
 </template>
 
 <style scoped>

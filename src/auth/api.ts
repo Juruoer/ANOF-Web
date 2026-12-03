@@ -1,6 +1,9 @@
 import type {ApiClient} from '../api/client.ts';
 import {cookieLogin, currentUser, empty, updatedUser, user} from './protocol.ts';
 
+import {requestDeletion} from './deletion.ts';
+import type {CurrentUser} from './protocol.ts';
+
 export class AuthApi {
     private readonly client: ApiClient;
 
@@ -41,6 +44,10 @@ export class AuthApi {
             decode: empty,
             identity: false
         });
+    }
+
+    deleteAccount(before: CurrentUser, password: string) {
+        return requestDeletion(this.client, '/api/v1/users/me/deletion', before, before.etag, password);
     }
 
     updateName(name: string, etag: string) {

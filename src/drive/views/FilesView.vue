@@ -10,7 +10,6 @@ import {downloadFile, requestDownload} from '../download.ts';
 import {cursorPagination, dateText, type TableOptions, type RowAction} from '../../components/table.ts';
 import {formatBytes} from '../../components/quantity.ts';
 import {notify} from '../../components/notifications.ts';
-import {ApiError} from '../../api/errors.ts';
 import {canEdit, type Node} from '../protocol.ts';
 import type {DrivePageContext} from '../page.ts';
 
@@ -104,11 +103,7 @@ const fileOptions = computed<TableOptions<Node>>(() => ({
                     message: `依次移动 ${nodes.length} 项，保留各自名称，各项独立生效。`,
                     spaces: [space.value!],
                     label: '确认批量移动',
-                    action: (_, target) => s.value.batch(nodes, node => {
-                        if (!canEdit(node, space.value!, s.value.api.user))
-                            throw new ApiError('rejected', 403, 'FORBIDDEN');
-                        return s.value.api.update(node, node.name, target!);
-                    })
+                    action: (_, target) => s.value.batchNodes(nodes, target!)
                 });
             }
         },
@@ -129,11 +124,7 @@ const fileOptions = computed<TableOptions<Node>>(() => ({
         },
         {
             label: '将所选项移入回收站',
-            run: nodes => confirm('批量移入回收站', `将依次处理 ${nodes.length} 项，各项独立生效。`, '确认批量移入回收站', () => s.value.batch(nodes, node => {
-                if (!canEdit(node, space.value!, s.value.api.user))
-                    throw new ApiError('rejected', 403, 'FORBIDDEN');
-                return s.value.api.remove(node);
-            }))
+            run: nodes => confirm('批量移入回收站', `将依次处理 ${nodes.length} 项，各项独立生效。`, '确认批量移入回收站', () => s.value.batchNodes(nodes))
         },
     ]
 }));

@@ -3,41 +3,16 @@ import DriveOperationDialog from '../../components/drive/DriveOperationDialog.vu
 import DataTable from '../../components/DataTable.vue';
 import {computed} from 'vue';
 import {formatBytes} from '../../components/quantity.ts';
-import {ApiError} from '../../api/errors.ts';
-import {runBatch} from '../../api/batch.ts';
 import type {DrivePageContext} from '../page.ts';
 import {cursorPagination, dateText, type TableOptions} from '../../components/table.ts';
 import type {Trash} from '../protocol.ts';
 
 const {context} = defineProps<{ context: DrivePageContext }>();
-const {s, busy, operation, confirm, report} = context;
-
-async function trashOperation(item: Trash, purge: boolean) {
-    try {
-        return await (purge ? s.value.api.purge(item) : s.value.api.restore(item));
-    } catch (error) {
-        if (error instanceof ApiError && error.kind === 'unknown') {
-            for (const query of [() => s.value.api.trash(item.id, item.space_id), () => s.value.api.node(item.root_node_id)])
-                try {
-                    await query();
-                } catch {
-                }
-        }
-        throw error;
-    }
-}
+const {s, busy, operation, confirm} = context;
 
 function trashBatch(items: Trash[], purge: boolean) {
-    confirm(purge ? '永久删除所选项' : '恢复所选项', `依次处理 ${items.length} 项，各项独立生效。`, purge ? '确认永久删除' : '确认恢复', async () => {
-        let results: {
-            name: string;
-            message: string;
-        }[] = [];
-        await s.value.mutate(async () => {
-            results = await runBatch(items, i => i.name, i => trashOperation(i, purge));
-        }, [], '批量操作已结束。', s.value.route);
-        report(results);
-    });
+    confirm(purge ? '永久删除所选项' : '恢复所选项', `处理 ${items.length} 项，各项独立生效。`,
+        purge ? '确认永久删除' : '确认恢复', () => s.value.batchTrash(items, purge));
 }
 
 const trashOptions = computed<TableOptions<Trash>>(() => ({

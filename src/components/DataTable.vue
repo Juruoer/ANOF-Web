@@ -57,9 +57,9 @@ function sort({prop, order}: {
                      v-bind="column.width?{width:column.width}:{}" show-overflow-tooltip>
         <template #default="{row}">{{ column.value(row) }}</template>
       </ElTableColumn>
-      <ElTableColumn label="操作" :width="180">
+      <ElTableColumn v-if="options.actions" label="操作" :width="180">
         <template #default="{row}">
-          <RowActions :actions="options.actions(row)"/>
+          <RowActions :actions="options.actions!(row)"/>
         </template>
       </ElTableColumn>
     </ElTable>

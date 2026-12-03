@@ -1,5 +1,5 @@
 import {ApiClient} from '../api/client.ts';
-import {id, invalid} from '../api/decode.ts';
+import {etag, id, invalid, keys} from '../api/decode.ts';
 import {DEFAULT_PAGE_SIZE, pageQuery, sortQuery, type Sort} from '../api/pagination.ts';
 import {empty} from '../auth/protocol.ts';
 import type {CurrentUser} from '../auth/protocol.ts';
@@ -16,6 +16,16 @@ import {
     validateSearch
 } from './protocol.ts';
 import type {Node, Trash} from './protocol.ts';
+
+import {postBatch, plainSuccess} from '../api/batch.ts';
+
+function nodeTargets(nodes: readonly Node[]) {
+    return nodes.map(n => ({node_id: n.id, if_match: etag(n.etag, 'node', [n.id])}));
+}
+
+function trashTargets(items: readonly Trash[]) {
+    return items.map(t => ({trash_id: t.id, if_match: etag(t.etag, 'trash', [t.id], t.revision)}));
+}
 
 export class DriveApi {
     readonly client: ApiClient;
@@ -155,6 +165,31 @@ export class DriveApi {
                 return n;
             }
         });
+    }
+
+    moveNodes(nodes: readonly Node[], parentId: string) {
+        return postBatch(this.client, '/api/v1/nodes/batch/move', 'node_id', nodeTargets(nodes), plainSuccess, {parent_id: id(parentId)});
+    }
+
+    trashNodes(nodes: readonly Node[]) {
+        return postBatch(this.client, '/api/v1/nodes/batch/trash', 'node_id', nodeTargets(nodes), row => {
+            keys(row, ['id', 'outcome', 'trash_id']);
+            return {trash_id: id(row.trash_id)};
+        });
+    }
+
+    restoreItems(items: readonly Trash[]) {
+        const roots = items.map(t => t.root_node_id);
+        return postBatch(this.client, '/api/v1/trash/batch/restore', 'trash_id', trashTargets(items), (row, _target, index) => {
+            keys(row, ['id', 'outcome', 'node_id']);
+            const nodeId = id(row.node_id);
+            if (nodeId !== roots[index]) return invalid();
+            return {node_id: nodeId};
+        });
+    }
+
+    purgeItems(items: readonly Trash[]) {
+        return postBatch(this.client, '/api/v1/trash/batch/purge', 'trash_id', trashTargets(items), plainSuccess);
     }
 
     purge(source: Trash) {

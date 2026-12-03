@@ -1,5 +1,5 @@
 import {rowAction,closeDialogs} from './actions.mjs';
-import { test, expect, login, notice } from './fixture.mjs';
+import { test, expect, login, notice, adminPassword } from './fixture.mjs';
 async function request(page, path, method = 'GET', body, etag, expected = 200) {
   const result = await page.evaluate(async ({ path, method, body, etag }) => {
     const response = await fetch(path, { method, mode: 'same-origin', credentials: 'same-origin', referrerPolicy: 'same-origin', headers: {
@@ -27,21 +27,25 @@ async function confirm(page, button) {
   await admin(page).getByRole('button', { name: `确认${button}`, exact: true }).click();
 }
 
-test('administrator invitation handover, revocation and enable/disable invalidate old member sessions', async ({ page, site }) => {
+test('administrator invitation handover, revocation and enable/disable invalidate old member sessions', async ({ page, site, browserName }) => {
   await login(page, site.origin); await open(page);
   await page.locator('.sidebar').getByRole('menuitem', { name: '邀请管理', exact: true }).click();
   await ensureInviteDialog(page);await admin(page).getByLabel('最多使用次数（1–10000）').fill('2');
   await ensureInviteDialog(page);await admin(page).getByRole('dialog',{name:'创建邀请'}).getByRole('button', { name: '确认', exact: true }).click();
   await expect(notice(page, '邀请已创建')).toContainText('邀请已创建');
-  await expect(admin(page).getByLabel('一次性邀请码', { exact: true })).toHaveCount(0);
+  await expect(admin(page).getByRole('textbox', {name:'一次性邀请码', exact:true})).toHaveCount(0);
   await admin(page).getByRole('button', { name: '显示一次性邀请码' }).click();
-  const secret = await admin(page).getByLabel('一次性邀请码', { exact: true }).inputValue();
+  const secret = await admin(page).getByRole('textbox', {name:'一次性邀请码', exact:true}).inputValue();
   const password = 'enabled-member-test-password'; site.secrets.push(secret, password);
   expect(await page.evaluate(() => localStorage.length + sessionStorage.length)).toBe(0);
   expect(await page.evaluate(async () => (await indexedDB.databases()).length)).toBe(0);
   expect(page.url().includes(secret)).toBe(false);
-  await admin(page).getByRole('button', { name: '已完成交接，清除秘密' }).click();
-  await expect(admin(page).getByLabel('一次性邀请码', { exact: true })).toHaveCount(0);
+  await page.bringToFront();
+  if (browserName === 'chromium') await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], {origin:site.origin});
+  await admin(page).getByRole('button', {name:'复制并关闭'}).click();
+  await expect(notice(page, '邀请码已复制')).toBeVisible();
+  if (browserName === 'chromium') expect(await page.evaluate(async expected => (await navigator.clipboard.readText()) === expected, secret)).toBe(true);
+  await expect(admin(page).getByRole('textbox', {name:'一次性邀请码', exact:true})).toHaveCount(0);
   await expect(admin(page).getByRole('button', { name: '显示一次性邀请码' })).toHaveCount(0);
   const memberContext = await site.context(); const memberPage = await memberContext.newPage();
   await memberPage.goto(site.origin + '/#/register');
@@ -224,30 +228,38 @@ test('controlled hidden event clears shown invitation secrets; real logout clear
     await page.locator('.sidebar').getByRole('menuitem', { name: '邀请管理', exact: true }).click();
     await ensureInviteDialog(page);await admin(page).getByRole('dialog',{name:'创建邀请'}).getByRole('button', { name: '确认', exact: true }).click();
     await admin(page).getByRole('button', { name: '显示一次性邀请码' }).click();
-    site.secrets.push(await admin(page).getByLabel('一次性邀请码', { exact: true }).inputValue());
+    site.secrets.push(await admin(page).getByRole('textbox', {name:'一次性邀请码', exact:true}).inputValue());
   }
   await reveal();
-  await ensureInviteDialog(page);await expiry.fill('23456'); await expiry.focus();
-  await expiry.evaluate(node => { window.adminDraft = node; });
   // Headless Shell 不随 bringToFront 改变可见性；明确注入事件，仅验证应用处理，不冒充桌面切换证据。
   await page.evaluate(() => {
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
     document.dispatchEvent(new Event('visibilitychange'));
   });
-  await expect(page.getByLabel('一次性邀请码', { exact: true })).toHaveCount(0);
-  await expect(expiry).toHaveValue('23456');
-  expect(await expiry.evaluate(node => node === window.adminDraft && document.activeElement === node)).toBe(true);
+  await expect(page.getByRole('textbox', {name:'一次性邀请码', exact:true})).toHaveCount(0);
   await page.evaluate(() => {
     Reflect.deleteProperty(document, 'visibilityState');
     document.dispatchEvent(new Event('visibilitychange'));
   });
   await expect(page.getByRole('button', { name: '重新核对身份', exact: true })).toBeHidden();
   await expect(page.getByRole('heading', { name: '邀请管理', exact: true })).toBeVisible();
-  await expect(page.getByLabel('一次性邀请码', { exact: true })).toHaveCount(0);
+  await expect(page.getByRole('textbox', {name:'一次性邀请码', exact:true})).toHaveCount(0);
   await reveal();
+  const dialog = page.getByRole('dialog', {name:'一次性邀请码', exact:true});
+  await page.evaluate(() => Object.defineProperty(navigator.clipboard, 'writeText', {
+    configurable:true, value:async () => { throw new DOMException('Denied', 'NotAllowedError'); }
+  }));
+  await dialog.getByRole('button', {name:'复制并关闭'}).click();
+  await expect(notice(page, '请选中邀请码后手动复制')).toBeVisible();
+  await expect(dialog.getByRole('textbox', {name:'一次性邀请码', exact:true})).toBeVisible();
+  await dialog.getByRole('button', {name:'Close this dialog'}).click();
+  await expect(dialog).toHaveCount(0);
+  await ensureInviteDialog(page);
+  await page.getByRole('dialog',{name:'创建邀请'}).getByRole('button',{name:'确认',exact:true}).click();
+  await expect(admin(page).getByRole('button', {name:'显示一次性邀请码'})).toBeVisible();
   await page.getByRole('menuitem', { name: '退出登录', exact: true }).click();await page.getByRole('button',{name:'确认退出登录',exact:true}).click();
   await expect(notice(page, '已确认登出。')).toHaveText('已确认登出。');
-  await expect(page.getByLabel('一次性邀请码', { exact: true })).toHaveCount(0);
+  await expect(page.getByRole('textbox', {name:'一次性邀请码', exact:true})).toHaveCount(0);
   await expect(page.getByRole('menuitem', { name: '用户管理', exact: true })).toHaveCount(0);
 });
 
@@ -260,3 +272,97 @@ async function ensureLimits(page,storage){
  else if(new URL(page.url()).hash === '#/admin/users')await rowAction(page,memberRow(page),'私有空间配额');
  else await admin(page).getByRole('button',{name:'修改配额',exact:true}).click();
 }
+
+test('batch deletion rejects the wrong password then reconciles a lost accepted reply by original ID', async ({page, site}) => {
+  const endpoint = '/api/v1/admin/user-deletions/batch';
+  await page.addInitScript(endpoint => {
+    const original = window.fetch;
+    window.fetch = async (...args) => {
+      const response = await original(...args);
+      if (window.dropDeletionReply && args[0] === endpoint && response.status === 200) {
+        const reply = await response.json();
+        if (reply.items[0].outcome === 'SUCCEEDED') throw new TypeError('Controlled accepted response loss');
+      }
+      return response;
+    };
+  }, endpoint);
+  await login(page, site.origin);
+  const target = await member(page, site);
+  const path = '/api/v1/admin/users/' + target.id;
+  const detail = await request(page, path);
+  await request(page, path, 'PATCH', {enabled: false}, detail.etag);
+  await open(page);
+  const select = async password => {
+    await memberRow(page).getByRole('checkbox').check();
+    await page.locator('.admin .selection-toolbar').getByRole('button', {name:'注销用户', exact:true}).click();
+    const dialog = page.getByRole('dialog', {name:'注销用户', exact:true});
+    await dialog.getByLabel('管理员当前密码').fill(password);
+    await dialog.getByRole('button', {name:'确认注销'}).click();
+  };
+  const writes = [];
+  page.on('request', r => { if (r.url().endsWith(endpoint)) writes.push(r.method()); });
+  const wrong = 'wrong-fixture-password';
+  site.secrets.push(wrong);
+  const rejected = page.waitForResponse(r => r.url().endsWith(endpoint));
+  await select(wrong);
+  expect((await rejected).status()).toBe(403);
+  await request(page, path + '/deletion', 'GET', undefined, undefined, 404);
+  await page.evaluate(() => { window.dropDeletionReply = true; });
+  const reconciled = page.waitForResponse(r => r.url().endsWith(path + '/deletion') && r.status() === 200);
+  await select(adminPassword);
+  await reconciled;
+  await expect(memberRow(page)).toHaveCount(0);
+  expect((await request(page, '/api/v1/users/me')).body.role).toBe('administrator');
+  expect((await request(page, '/api/v1/admin/user-deletions')).body.items.some(t => t.user_id === target.id)).toBe(true);
+  expect(writes).toEqual(['POST', 'POST']);
+});
+
+test('single delegated deletion and the read-only processing and blocked task views', async ({page, site}) => {
+  await login(page, site.origin);
+  const user = await member(page, site);
+  await open(page);
+  await rowAction(page, memberRow(page), '注销用户');
+  const confirm = page.getByRole('dialog', {name:'注销用户', exact:true});
+  await confirm.getByLabel('管理员当前密码').fill(adminPassword);
+  const response = page.waitForResponse(r => r.url().endsWith('/users/' + user.id + '/deletion') && r.request().method() === 'POST');
+  await confirm.getByRole('button', {name:'确认注销'}).click();
+  expect((await response).status()).toBe(202);
+  await expect(memberRow(page)).toHaveCount(0);
+  const task = (await request(page, '/api/v1/admin/users/' + user.id + '/deletion')).body;
+  const first = page.waitForResponse(r => r.url().includes('/admin/user-deletions?') && r.url().includes('PROCESSING'));
+  await page.getByRole('button', {name:'查看正在注销的用户'}).click();
+  expect((await first).status()).toBe(200);
+  const dialog = page.getByRole('dialog', {name:'正在注销的用户'});
+  await expect(dialog.locator('.el-table')).toBeVisible();
+  expect(await dialog.evaluate(node => {
+    const table = node.querySelector('.el-table').getBoundingClientRect();
+    const bounds = node.getBoundingClientRect();
+    return table.left >= bounds.left && table.right <= bounds.right + 1;
+  })).toBe(true);
+  // Control the short-lived states independently of the background cleanup worker.
+  await page.route('**/api/v1/admin/user-deletions?**', route => {
+    const state = new URL(route.request().url()).searchParams.get('state');
+    return route.fulfill({json:{items:[{...task, state, phase:'PRIVATE_TREE', reason:state === 'BLOCKED' ? 'INTEGRITY_ERROR' : null,
+      login_name:state === 'BLOCKED' ? null : user.login}], next_cursor:null}});
+  });
+  await dialog.getByRole('button', {name:'刷新', exact:true}).click();
+  await expect(dialog.getByRole('cell', {name:user.login, exact:true})).toBeVisible();
+  await dialog.getByText('受阻', {exact:true}).first().click();
+  await expect(dialog.getByText('完整性错误，需管理员检查实例')).toBeVisible();
+  await expect(dialog.getByRole('cell', {name:user.id})).toBeVisible();
+  await dialog.getByRole('button', {name:'关闭', exact:true}).click();
+  await expect(dialog).toHaveCount(0);
+});
+
+test('selected invitations are revoked by one batch request', async ({page, site}) => {
+  await login(page, site.origin);
+  for (let i=0; i<2; i++) site.secrets.push((await request(page,'/api/v1/admin/invites','POST',{},undefined,201)).body.token);
+  await open(page);
+  await page.getByRole('menuitem',{name:'邀请管理',exact:true}).click();
+  await page.locator('.admin .el-table__header-wrapper').getByRole('checkbox').check();
+  await page.getByRole('button',{name:'撤销所选邀请'}).click();
+  const result = page.waitForResponse(r=>r.url().endsWith('/invites/batch/revoke'));
+  await page.getByRole('button',{name:'确认撤销邀请'}).click();
+  expect((await (await result).json()).items.map(i=>i.outcome)).toEqual(['SUCCEEDED','SUCCEEDED']);
+  await expect(page.locator('.admin .el-table__body-wrapper tr').filter({hasText:'已撤销'})).toHaveCount(2);
+});

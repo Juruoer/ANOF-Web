@@ -27,6 +27,21 @@ test('desktop registration reports all local requirements together without sendi
 test('desktop file selection, ancestor navigation, partial batch outcomes, capacity and CSP',async({page,site},info)=>{
  await page.setViewportSize({width:1440,height:900});
  await page.addInitScript(()=>{window.desktopCsp=[];document.addEventListener('securitypolicyviolation',event=>{window.desktopCsp.push(event.violatedDirective);});});
+ await page.addInitScript(()=>{
+   const original=window.fetch;
+   window.fetch=async(path,options)=>{
+     const betaId=window.batchFaultTarget;
+     if(!betaId||path!=='/api/v1/nodes/batch/trash')return original(path,options);
+     const body=JSON.parse(options.body);
+     body.items.find(i=>i.node_id===betaId).if_match='"node-'+betaId+'-999"';
+     const response=await original(path,{...options,body:JSON.stringify(body)});
+     const reply=await response.json();
+     const second=reply.items.find(i=>i.id===betaId);
+     if(second.code!=='PRECONDITION_FAILED')throw Error('Controlled condition was not rejected');
+     second.outcome='UNKNOWN';second.code='COMMIT_OUTCOME_UNKNOWN';
+     return new Response(JSON.stringify(reply),{status:200,headers:{'Content-Type':'application/json'}});
+   };
+ });
  await login(page,site.origin);
  const space=(await request(page,'/api/v1/spaces')).items.find(s=>s.kind==='private');
  const make=(name,parent=space.root_node_id)=>request(page,'/api/v1/nodes','POST',{space_id:space.id,parent_id:parent,name});
@@ -50,10 +65,13 @@ test('desktop file selection, ancestor navigation, partial batch outcomes, capac
    await expect(directory.getByRole('button', {name, exact:true})).toHaveCount(0);
  await page.screenshot({animations:'disabled',path:info.outputPath('files.png')});
  expect(await page.evaluate(()=>getComputedStyle(document.querySelector('.workspace-content')).overflowY==='visible'&&document.documentElement.scrollWidth<=innerWidth)).toBe(true);
- let deletions=0;page.on('request',r=>{if(r.method()==='DELETE'&&r.url().includes('/nodes/'))deletions++;});
- await page.route('**/api/v1/nodes/'+beta.id,async route=>{if(route.request().method()==='DELETE')await route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({error:{code:'TEMPORARILY_UNAVAILABLE',message:'controlled',request_id:'10000000-0000-4000-8000-000000000001',details:{}}})});else await route.continue();});
+ let batches=0, singleDeletes=0;
+ page.on('request',r=>{if(r.method()==='DELETE'&&r.url().includes('/nodes/'))singleDeletes++;});
+ // Keep both writes inside the trusted browser. Give Beta a stale condition, then mask its refusal.
+ page.on('request',r=>{if(r.url().endsWith('/nodes/batch/trash')&&r.method()==='POST')batches++;});
+ await page.evaluate(id=>{window.batchFaultTarget=id;},beta.id);
  await all.check();await drive.getByRole('button',{name:'将所选项移入回收站'}).click();await drive.getByRole('button',{name:'确认批量移入回收站'}).click();
- const results=page.locator('.el-notification').last();await expect(results).toContainText('Alpha：操作已确认');await expect(results).toContainText('Beta：操作结果未知');expect(deletions).toBe(2);
+ const results=page.locator('.el-notification').last();await expect(results).toContainText('Alpha：操作已确认');await expect(results).toContainText('Beta：操作结果未知');expect(batches).toBe(1);expect(singleDeletes).toBe(0);
  await expect(rows).toHaveCount(1);await expect(drive.getByText('已选 0 项（仅当前页）',{exact:true})).toBeVisible();
  await page.getByRole('menuitem',{name:'个人中心',exact:true}).click();await page.getByRole('menuitem',{name:'容量使用',exact:true}).click();
  await expect(page.getByRole('article',{name:'个人空间',exact:true})).toBeVisible();await expect(page.getByText('上传预留',{exact:true}).first()).toBeVisible();
@@ -72,7 +90,10 @@ test('desktop long filenames support keyboard selection, explicit batch move and
  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
  await page.screenshot({animations:'disabled',path:info.outputPath('long-name.png')});
  await drive.getByRole('button',{name:'移动所选项',exact:true}).click();await drive.getByRole('button',{name:'目标：我的空间'}).click();
- await drive.getByRole('button',{name:'Target',exact:true}).click();await expect(drive.getByRole('navigation',{name:'当前目标路径'})).toContainText('Target');await drive.getByRole('button',{name:'确认批量移动'}).click();
+ await drive.getByRole('button',{name:'Target',exact:true}).click();await expect(drive.getByRole('navigation',{name:'当前目标路径'})).toContainText('Target');
+ const moved=page.waitForResponse(r=>r.url().endsWith('/nodes/batch/move'));
+ await drive.getByRole('button',{name:'确认批量移动'}).click();
+ expect((await (await moved).json()).items.map(i=>i.outcome)).toEqual(['SUCCEEDED']);
  await expect(page.locator('.el-notification').last()).toContainText('操作已确认');
  const target=drive.locator('.el-table__body-wrapper tr').filter({has:page.getByText('Target',{exact:true})});await target.getByRole('button',{name:'打开目录'}).click();await expect(drive.getByText(name,{exact:true})).toBeVisible();
  await drive.getByRole('button',{name:'上传到当前目录',exact:true}).click();await expect(page.getByRole('dialog',{name:'上传文件',exact:true})).toContainText('上传位置：Target');
@@ -134,4 +155,28 @@ test('teleported menus recheck identity admission and dialogs close outside with
  await page.locator('.el-overlay-dialog:visible').click({position:{x:10,y:10}});await expect(modal).toBeHidden();expect(writes).toBe(0);
  await page.locator('.drive').getByRole('button',{name:'上传到当前目录'}).click();await expect(modal.getByRole('list',{name:'本次选择的文件'}).locator('li')).toHaveCount(0);await closeDialogs(page);
  expect((await request(page,`/api/v1/nodes/${folder.id}`)).name).toBe('Menu target');
+});
+
+test('selected trash entries restore to the original directory or purge through the batch endpoints',async({page,site})=>{
+ await login(page,site.origin);
+ const space=(await request(page,'/api/v1/spaces')).items.find(s=>s.kind==='private');
+ for(const name of ['restore-me','purge-me']) await request(page,'/api/v1/nodes','POST',{space_id:space.id,parent_id:space.root_node_id,name});
+ await page.getByRole('menuitem',{name:'文件管理',exact:true}).click();
+ const drive=page.locator('.drive');
+ await drive.locator('.el-table__header-wrapper').getByRole('checkbox').check();
+ await drive.getByRole('button',{name:'将所选项移入回收站'}).click();
+ const trashed=page.waitForResponse(r=>r.url().endsWith('/nodes/batch/trash'));
+ await drive.getByRole('button',{name:'确认批量移入回收站'}).click();
+ expect((await (await trashed).json()).items.map(i=>i.outcome)).toEqual(['SUCCEEDED','SUCCEEDED']);
+ await page.getByRole('menuitem',{name:'个人回收站',exact:true}).click();
+ for(const [name,action,confirm,path] of [['restore-me','恢复所选项','确认恢复','restore'],['purge-me','永久删除所选项','确认永久删除','purge']]){
+   const row=drive.locator('.el-table__body-wrapper tr').filter({has:page.getByText(name,{exact:true})});
+   await row.getByRole('checkbox').check();
+   await drive.getByRole('button',{name:action,exact:true}).click();
+   const reply=page.waitForResponse(r=>r.url().endsWith('/trash/batch/'+path));
+   await drive.getByRole('dialog').getByRole('button',{name:confirm,exact:true}).click();
+   expect((await (await reply).json()).items.map(i=>i.outcome)).toEqual(['SUCCEEDED']);
+   await expect(row).toHaveCount(0);
+ }
+ expect((await request(page,'/api/v1/nodes/'+space.root_node_id+'/children')).items.map(n=>n.name)).toEqual(['restore-me']);
 });

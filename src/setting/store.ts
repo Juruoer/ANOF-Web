@@ -1,3 +1,4 @@
+import {selectionReport, validateSelection} from '../api/batch.ts';
 import type {Sort} from '../api/pagination.ts';
 import {ApiError, CONFLICT, describeFailure, RECONCILE} from '../api/errors.ts';
 import type {User} from '../auth/protocol.ts';
@@ -180,15 +181,16 @@ export class AdminStore {
         }
     }
 
-    async run(action: () => Promise<unknown>, success: string): Promise<void> {
+    async run(action: () => Promise<unknown>, success: string | (() => string)): Promise<void> {
         if (!this.#alive || this.loading || this.writing) throw new ApiError('busy');
         this.clearSecret(false);
         this.writing = true;
         this.notice = '';
         this.onChange();
-        let notice = success;
+        let notice = '';
         try {
             await action();
+            notice = typeof success === 'string' ? success : success();
         } catch (error) {
             notice = error instanceof ApiError && error.status === 412 ? CONFLICT : describeFailure(error);
             if (error instanceof ApiError && error.kind === 'unknown' && this.route.kind === 'invites') notice = `${RECONCILE} 请核对邀请列表；创建响应丢失时无法再次取回秘密，不要自动补建邀请。`;
@@ -204,6 +206,58 @@ export class AdminStore {
                 }
             }
         }
+    }
+
+    async disableSelected(users: User[]) {
+        validateSelection(users, this.users);
+        const signal = this.#controller.signal;
+        let report = '';
+        await this.run(async () => {
+            const skipped = new Map<string, string>();
+            const profiles = new Map<string, AdminUser>();
+            for (const user of users) {
+                signal.throwIfAborted();
+                if (user.role === 'administrator') skipped.set(user.id, '跳过：无法禁用管理员。');
+                else if (!user.enabled) skipped.set(user.id, '跳过：用户已禁用。');
+                else {
+                    try {
+                        const profile = await this.api.user(user.id, signal);
+                        if (!profile.user.enabled) skipped.set(user.id, '跳过：用户已禁用。');
+                        else if (profile.user.revision !== user.revision || profile.user.role !== 'member')
+                            skipped.set(user.id, '跳过：资料已变化，请刷新后重新确认。');
+                        else profiles.set(user.id, profile);
+                    } catch (error) {
+                        if (error instanceof ApiError && error.status === 404) skipped.set(user.id, '跳过：账户已不可见。');
+                        else {
+                            report = '未发送禁用请求，读取目标资料失败。' + describeFailure(error);
+                            return;
+                        }
+                    }
+                }
+            }
+            report = await selectionReport(users, u => u.login, skipped,
+                eligible => this.api.disableUsers(eligible.map(u => profiles.get(u.id)!)),
+                async user => (await this.api.user(user.id, signal)).user.enabled ? '账户当前已启用。' : '账户当前已禁用。',
+                signal);
+        }, () => report);
+    }
+
+    async revokeSelected(items: Invite[]) {
+        validateSelection(items, this.invites);
+        const signal = this.#controller.signal;
+        let report = '';
+        await this.run(async () => {
+            const skipped = new Map(items.filter(i => i.revoked_at).map(i => [i.id, '跳过：已撤销。']));
+            let snapshot: ReturnType<AdminApi['invites']> | undefined;
+            report = await selectionReport(items, i => i.id, skipped,
+                eligible => this.api.revokeInvites(eligible.map(i => i.id)),
+                async invite => {
+                    snapshot ??= this.api.invites(this.cursor, signal, this.sort);
+                    const current = (await snapshot).items.find(i => i.id === invite.id);
+                    if (!current) return '当前页未查到该邀请。';
+                    return current.revoked_at ? `当前撤销时间：${new Date(current.revoked_at).toLocaleString('zh-CN')}。` : '当前邀请尚未撤销。';
+                }, signal);
+        }, () => report);
     }
 
     async createInvite(max: number, seconds: number): Promise<void> {

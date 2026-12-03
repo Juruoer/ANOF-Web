@@ -15,8 +15,9 @@ test('private CA trust is required; Cookie bootstrap, text rendering and logout'
   await page.reload();
   await expect(page.getByRole('heading', { name: '账户资料' })).toBeVisible();
   const malicious = '<img src=x onerror="window.compromised=1">';
+  await page.getByRole('button', {name:'修改显示名称', exact:true}).click();
   await page.getByLabel('新的显示名称').fill(malicious);
-  await page.getByRole('button', { name: '保存显示名称' }).click();
+  await page.getByRole('button', { name: '确认修改' }).click();
   await expect(page.locator('dd').filter({ hasText: malicious })).toBeVisible();
   const savedNotice=page.locator('.el-notification').filter({hasText:'显示名称已更新。'});await expect(savedNotice).toBeVisible();
   await expect(page.locator('.identity-feedback')).not.toContainText('显示名称已更新。');
@@ -83,8 +84,9 @@ test('412 refresh requires another decision; committed response loss never repla
   });
   let writes = 0;
   page.on('request', request => { if (request.method() === 'PATCH') writes++; });
+  await page.getByRole('button', {name:'修改显示名称', exact:true}).click();
   await page.getByLabel('新的显示名称').fill('Conflict choice');
-  await page.getByRole('button', { name: '保存显示名称' }).click();
+  await page.getByRole('button', { name: '确认修改' }).click();
   await expect(notice(page, '资料已发生变化')).toContainText('资料已发生变化');
   await expect(page.getByLabel('新的显示名称')).toHaveValue('Concurrent edit');
   expect(writes).toBe(1);
@@ -102,8 +104,9 @@ test('412 refresh requires another decision; committed response loss never repla
   });
   await page.reload();
   await expect(page.getByRole('heading', { name: '账户资料' })).toBeVisible();
+  await page.getByRole('button', {name:'修改显示名称', exact:true}).click();
   await page.getByLabel('新的显示名称').fill('Committed but response lost');
-  await page.getByRole('button', { name: '保存显示名称' }).click();
+  await page.getByRole('button', { name: '确认修改' }).click();
   await expect(notice(page, '操作结果未知')).toContainText('操作结果未知');
   await expect(page.getByLabel('新的显示名称')).toHaveValue('Committed but response lost');
   expect(writes).toBe(2);
@@ -203,6 +206,7 @@ test('browser rejects unmarked authentication and cross-origin fetch', async ({ 
 
 test('controlled unchanged and failed identity checks retain draft nodes and focus while gating writes',async({page,site})=>{
  await login(page,site.origin);
+ await page.getByRole('button',{name:'修改显示名称',exact:true}).click();
  const draft=page.getByLabel('新的显示名称',{exact:true});await draft.fill('Preserved draft');await draft.focus();
  await draft.evaluate(node=>{window.draftNode=node;});
  let release;let holding=true;const held=new Promise(resolve=>{release=resolve;});let reads=0,writes=0;
@@ -211,15 +215,15 @@ test('controlled unchanged and failed identity checks retain draft nodes and foc
  const visible=()=>page.evaluate(()=>{Object.defineProperty(document,'visibilityState',{configurable:true,value:'hidden'});document.dispatchEvent(new Event('visibilitychange'));Object.defineProperty(document,'visibilityState',{configurable:true,value:'visible'});document.dispatchEvent(new Event('visibilitychange'));Reflect.deleteProperty(document,'visibilityState');});
  await visible();await expect(page.locator('.workspace-content')).toHaveAttribute('aria-busy','true');await visible();
  expect(await draft.evaluate(node=>node===window.draftNode&&document.activeElement===node)).toBe(true);expect(reads).toBe(1);
- await expect(page.getByRole('button',{name:'保存显示名称'})).toBeDisabled();await draft.press('Enter');expect(writes).toBe(0);
+ await expect(page.getByRole('button',{name:'确认修改'})).toBeDisabled();await draft.press('Enter');expect(writes).toBe(0);
  await draft.focus();holding=false;release();await expect(notice(page, '正在核对')).toHaveCount(0);await expect(draft).toHaveValue('Preserved draft');
  expect(await draft.evaluate(node=>node===window.draftNode&&document.activeElement===node)).toBe(true);
  await page.unroute('**/api/v1/users/me');
  await page.route('**/api/v1/users/me',route=>route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({error:{code:'TEMPORARILY_UNAVAILABLE',message:'controlled',request_id:'10000000-0000-4000-8000-000000000001',details:{}}})}));
- await visible();await expect(page.getByRole('button',{name:'重新核对身份',exact:true})).toBeVisible();await expect(draft).toHaveValue('Preserved draft');
+ await visible();await expect(page.getByRole('dialog').getByRole('button',{name:'重新核对身份',exact:true})).toBeVisible();await expect(draft).toHaveValue('Preserved draft');
  expect(await draft.evaluate(node=>node===window.draftNode&&document.activeElement===node)).toBe(true);
- await expect(page.getByRole('button',{name:'保存显示名称'})).toBeDisabled();await draft.press('Enter');expect(writes).toBe(0);
- await page.unroute('**/api/v1/users/me');await page.getByRole('button',{name:'重新核对身份',exact:true}).click();await expect(page.getByRole('button',{name:'重新核对身份',exact:true})).toBeHidden();await expect(draft).toHaveValue('Preserved draft');
+ await expect(page.getByRole('button',{name:'确认修改'})).toBeDisabled();await draft.press('Enter');expect(writes).toBe(0);
+ await page.unroute('**/api/v1/users/me');await page.getByRole('dialog').getByRole('button',{name:'重新核对身份',exact:true}).click();await expect(page.getByRole('dialog').getByRole('button',{name:'重新核对身份',exact:true})).toBeHidden();await expect(draft).toHaveValue('Preserved draft');
 });
 
 test('anonymous form drafts survive controlled revalidation and navigation erases retained passwords',async({page,site})=>{

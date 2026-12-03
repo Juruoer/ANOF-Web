@@ -1,13 +1,23 @@
 import {ApiClient} from '../api/client.ts';
-import {id, invalid} from '../api/decode.ts';
+import {etag, id, invalid, keys} from '../api/decode.ts';
 import {ApiError} from '../api/errors.ts';
 import {DEFAULT_PAGE_SIZE, pageQuery, sortQuery, type Sort} from '../api/pagination.ts';
-import {empty, user} from '../auth/protocol.ts';
+import {empty, user, validatePassword} from '../auth/protocol.ts';
 import type {CurrentUser} from '../auth/protocol.ts';
 import {DriveApi} from '../drive/api.ts';
 import {boundedPage} from '../drive/protocol.ts';
 import {adminUser, createdInvite, inputQuantity, invitePage, managedQuota, storage} from './protocol.ts';
 import type {AdminUser, ManagedQuota, QuotaTarget, Storage} from './protocol.ts';
+
+import {postBatch, plainSuccess} from '../api/batch.ts';
+import {acceptedDeletion, requestDeletion, deletionTask, type DeletionState} from '../auth/deletion.ts';
+import {deletionPage} from './deletions.ts';
+
+function userTargets(profiles: readonly AdminUser[]) {
+    return profiles.map(({user, etag: tag}) => ({
+        user_id: user.id, if_match: etag(tag, 'user', [user.id], user.revision)
+    }));
+}
 
 export class AdminApi {
     readonly client: ApiClient;
@@ -34,6 +44,39 @@ export class AdminApi {
                 return result;
             }
         });
+    }
+
+    deleteUser(before: AdminUser, password: string) {
+        return requestDeletion(this.client, `/api/v1/admin/users/${id(before.user.id)}/deletion`, before.user, before.etag, password);
+    }
+
+    deletion(userId: string, signal?: AbortSignal) {
+        return this.client.request(`/api/v1/admin/users/${id(userId)}/deletion`, {
+            status: 200, ...(signal ? {signal} : {}), decode: value => deletionTask(value, userId)
+        });
+    }
+
+    deletions(state?: DeletionState, cursor?: string, signal?: AbortSignal) {
+        const query = pageQuery(DEFAULT_PAGE_SIZE, cursor) + (state ? `&state=${encodeURIComponent(state)}` : '');
+        return this.client.request(`/api/v1/admin/user-deletions?${query}`, {
+            status: 200, responseLimit: 131072, ...(signal ? {signal} : {}), decode: value => deletionPage(value, state)
+        });
+    }
+
+    deleteUsers(profiles: readonly AdminUser[], password: string) {
+        validatePassword(password);
+        return postBatch(this.client, '/api/v1/admin/user-deletions/batch', 'user_id', userTargets(profiles), (row, target) => {
+            keys(row, ['id', 'outcome', 'task']);
+            return {task: acceptedDeletion(row.task, target)};
+        }, {current_password: password});
+    }
+
+    disableUsers(profiles: readonly AdminUser[]) {
+        return postBatch(this.client, '/api/v1/admin/users/batch/disable', 'user_id', userTargets(profiles), plainSuccess);
+    }
+
+    revokeInvites(ids: readonly string[]) {
+        return postBatch(this.client, '/api/v1/admin/invites/batch/revoke', 'invite_id', ids.map(invite_id => ({invite_id})), plainSuccess);
     }
 
     setEnabled(before: AdminUser, enabled: boolean) {

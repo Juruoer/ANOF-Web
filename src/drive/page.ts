@@ -17,14 +17,7 @@ function createDrivePage(api: DriveApi, section: () => Section | null) {
     watch(() => s.value.loading || s.value.writing ? '' : s.value.notice, message => {
         if (message) notify(message, store.error ? 'error' : 'info');
     }, {flush: 'sync'});
-    let previousResults: unknown;
-    store.onChange = () => {
-        triggerRef(s);
-        if (store.batchResults.length && previousResults !== store.batchResults) {
-            previousResults = store.batchResults;
-            report(store.batchResults);
-        }
-    };
+    store.onChange = () => triggerRef(s);
     const navigation = new AbortController();
     onScopeDispose(() => {
         navigation.abort();
@@ -64,13 +57,6 @@ function createDrivePage(api: DriveApi, section: () => Section | null) {
         openedByCopy = undefined;
         if (!alreadyOpen) void openSpace(kind, trash);
     }, {immediate: true});
-
-    function report(results: {
-        name: string;
-        message: string;
-    }[]) {
-        notify(results.map(r => `${r.name}：${r.message}`).join('\n'));
-    }
 
     const space = computed(() => s.value.spaces.find(space => 'space' in s.value.route && space.id === s.value.route.space));
     const busy = computed(() => s.value.loading || s.value.writing);
@@ -113,8 +99,7 @@ function createDrivePage(api: DriveApi, section: () => Section | null) {
         showOperation,
         upload,
         uploadTarget,
-        afterCopy,
-        report
+        afterCopy
     };
 }
 
