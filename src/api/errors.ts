@@ -5,12 +5,15 @@ export class ApiError extends Error {
     readonly status: number;
     readonly code: string;
 
-    constructor(kind: FailureKind, status = 0, code = '') {
+    readonly reason: string;
+
+    constructor(kind: FailureKind, status = 0, code = '', reason = '') {
         super(kind);
         this.name = 'ApiError';
         this.kind = kind;
         this.status = status;
         this.code = code;
+        this.reason = reason;
     }
 }
 
@@ -39,15 +42,18 @@ export function describeFailure(error: unknown): string {
         QUOTA_EXCEEDED: '空间或公共贡献的字节或节点配额不足；回收站仍占用配额。',
         NAME_CONFLICT: '目标已有同名文件或目录，请明确选择另一个名称。',
         PARENT_NOT_DIRECTORY: '目标不是目录，请重新选择目标。',
-        CROSS_SPACE_MOVE: '移动只能在同一空间内进行；单文件可以显式复制到其他空间。',
-        DIRECTORY_CYCLE: '不能将目录移入自身或其后代。',
-        DEPTH_LIMIT_EXCEEDED: '目标目录层级超出限制。',
+        CROSS_SPACE_MOVE: '只能在同一空间内移动。跨空间请使用复制。',
+        DIRECTORY_CYCLE: '不能将目录移动或复制到自身或其子目录中。',
+        DEPTH_LIMIT_EXCEEDED: '目标目录层级超出 128 层限制。',
         TREE_LIMIT_EXCEEDED: '此目录树超过单次操作的节点限制。',
         NODE_LIMIT_REACHED: '实例节点数已达上限。',
         RESTORE_TARGET_UNAVAILABLE: '历史原位置无法恢复，条目保留在回收站。',
         QUERY_LIMIT_EXCEEDED: '查询超过服务端预算，请缩小搜索范围。',
         STORAGE_BUDGET_EXCEEDED: '内容预算低于当前已计费内容加预留，服务器已拒绝修改。请核对最新计量。',
-        UPLOAD_LIMIT_REACHED: '服务器活动上传或保留记录已达上限，请稍后重新选择文件。',
+        UPLOAD_CONCURRENCY_LIMIT_REACHED: '账户上传并发已满，等待空闲名额。',
+        DOWNLOAD_CONCURRENCY_LIMIT_REACHED: '账户下载并发已满，请稍后下载。',
+        UPLOAD_BUSY: '上传正在写入或清理，请稍后核对进度。',
+        UPLOAD_LIMIT_REACHED: '服务器活动上传或保留记录已达上限，请等待登记名额。',
         STORAGE_FULL: '服务端存储空间不足，操作未能完成。',
         TEMPORARILY_UNAVAILABLE: '服务暂不可用，请稍后核对当前状态。',
         REQUEST_ORIGIN_REJECTED: '请求来源被拒绝，请从配置的 HTTPS 地址访问。',

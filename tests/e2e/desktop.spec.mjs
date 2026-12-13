@@ -89,22 +89,22 @@ test('desktop long filenames support keyboard selection, explicit batch move and
  await expect(drive.getByText(name,{exact:true})).toHaveText(name);
  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
  await page.screenshot({animations:'disabled',path:info.outputPath('long-name.png')});
- await drive.getByRole('button',{name:'移动所选项',exact:true}).click();await drive.getByRole('button',{name:'目标：我的空间'}).click();
+ await drive.getByRole('button',{name:'移动所选项',exact:true}).click();await drive.getByRole('button',{name:'目标：个人空间'}).click();
  await drive.getByRole('button',{name:'Target',exact:true}).click();await expect(drive.getByRole('navigation',{name:'当前目标路径'})).toContainText('Target');
  const moved=page.waitForResponse(r=>r.url().endsWith('/nodes/batch/move'));
- await drive.getByRole('button',{name:'确认批量移动'}).click();
+ await drive.getByRole('button',{name:'移动到所选目录'}).click();
  expect((await (await moved).json()).items.map(i=>i.outcome)).toEqual(['SUCCEEDED']);
  await expect(page.locator('.el-notification').last()).toContainText('操作已确认');
  const target=drive.locator('.el-table__body-wrapper tr').filter({has:page.getByText('Target',{exact:true})});await target.getByRole('button',{name:'打开目录'}).click();await expect(drive.getByText(name,{exact:true})).toBeVisible();
  await drive.getByRole('button',{name:'上传到当前目录',exact:true}).click();await expect(page.getByRole('dialog',{name:'上传文件',exact:true})).toContainText('上传位置：Target');
- await page.getByLabel('选择上传文件（最多 16 个）').setInputFiles({name:'queued.txt',mimeType:'text/plain',buffer:Buffer.from('small')});await page.getByRole('dialog',{name:'上传文件'}).getByRole('button',{name:'确认',exact:true}).click();await expect(page.locator('.upload-panel').getByText('queued.txt',{exact:true})).toBeVisible();
+ await page.getByLabel('选择上传文件').setInputFiles({name:'queued.txt',mimeType:'text/plain',buffer:Buffer.from('small')});await page.getByRole('dialog',{name:'上传文件'}).getByRole('button',{name:'确认',exact:true}).click();await expect(page.locator('.upload-panel').getByText('queued.txt',{exact:true})).toBeVisible();
  await expect(page.locator('.drive')).toBeVisible();
 });
 
 test('same-page retained file resumes after unknown PATCH and terminal history hides without deleting content',async({page,site})=>{
  await page.addInitScript(()=>{const original=fetch;let lost=false;window.hashRuns=0;const NativeWorker=Worker;window.Worker=class extends NativeWorker{constructor(...args){super(...args);window.hashRuns++;}};window.fetch=async(...args)=>{const response=await original(...args);if(!lost&&args[1]?.method==='PATCH'){lost=true;await response.arrayBuffer();throw new TypeError('Controlled committed response loss');}return response;};});
  await login(page,site.origin);await page.getByRole('menuitem',{name:'文件管理',exact:true}).click();
- await page.getByRole('button',{name:'上传到当前目录'}).click();await page.getByLabel('选择上传文件（最多 16 个）').setInputFiles({name:'retained.txt',mimeType:'text/plain',buffer:Buffer.from('retained-data')});await page.getByRole('dialog',{name:'上传文件'}).getByRole('button',{name:'确认',exact:true}).click();
+ await page.getByRole('button',{name:'上传到当前目录'}).click();await page.getByLabel('选择上传文件').setInputFiles({name:'retained.txt',mimeType:'text/plain',buffer:Buffer.from('retained-data')});await page.getByRole('dialog',{name:'上传文件'}).getByRole('button',{name:'确认',exact:true}).click();
  await expect(page.locator('.upload-panel').getByRole('button',{name:'继续：retained.txt'})).toBeVisible();await page.getByRole('menuitem',{name:'上传管理',exact:true}).click();
  await rowAction(page,page.locator('.transfers .el-table__body-wrapper tr').filter({hasText:'retained.txt'}),'继续上传');
  await expect(page.locator('.transfers .el-table__body-wrapper tr').filter({hasText:'retained.txt'})).toContainText('上传完成');await closeDialogs(page);expect(await page.evaluate(()=>window.hashRuns)).toBe(2);
@@ -147,7 +147,7 @@ test('teleported menus recheck identity admission and dialogs close outside with
  await page.locator('.drive').getByRole('button',{name:'上传到当前目录'}).click();
  const modal=page.getByRole('dialog',{name:'上传文件',exact:true});
  const name='long-name-'.repeat(12)+'.txt';
- await modal.getByLabel('选择上传文件（最多 16 个）').setInputFiles(Array.from({length:16},(_,i)=>({name:`${i}-${name}`,mimeType:'text/plain',buffer:Buffer.from('small')})));
+ await modal.getByLabel('选择上传文件').setInputFiles(Array.from({length:16},(_,i)=>({name:`${i}-${name}`,mimeType:'text/plain',buffer:Buffer.from('small')})));
  const list=modal.getByRole('list',{name:'本次选择的文件'});await expect(list.locator('li')).toHaveCount(16);
  expect(await list.evaluate(element=>element.scrollHeight>element.clientHeight&&getComputedStyle(element).overflowY==='auto')).toBe(true);
  await expect(modal.getByLabel(`上传名称：0-${name}`)).toHaveValue(`0-${name}`);

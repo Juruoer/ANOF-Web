@@ -11,6 +11,7 @@ import re
 import select
 import signal
 import socket
+import sqlite3
 import ssl
 import subprocess
 import sys
@@ -107,12 +108,26 @@ def serve(args):
         base = Path(directory)
         root = base / 'instance'; root.mkdir()
         initialize(args.anof, root)
+        metadata = root / '.anof'
+        require(json.loads((metadata / 'instance.json').read_text())['format_version'] == 10, 'unexpected instance format')
+        db = sqlite3.connect((metadata / 'metadata.sqlite3').as_uri() + '?mode=ro', uri=True)
+        try:
+            require(db.execute('PRAGMA user_version').fetchone() == (10,), 'unexpected database format')
+        finally:
+            db.close()
         public_port, other_port = port(), port()
         origin = f'https://localhost:{public_port}'
         config = root / '.anof/config.toml'
         value = config.read_text()
-        for name, replacement in {'port': '0', 'development_http': 'false', 'web_enabled': 'true',
-                'public_origin': json.dumps(origin), 'trusted_proxies': '["127.0.0.1"]'}.items():
+        overrides = {'port': '0', 'development_http': 'false', 'web_enabled': 'true',
+                'public_origin': json.dumps(origin), 'trusted_proxies': '["127.0.0.1"]'}
+        if args.upload_rate:
+            overrides['default_upload_rate_kib_s'] = str(args.upload_rate)
+        if args.admission_limit == 'user':
+            overrides['max_active_uploads_per_user'] = '2'
+        elif args.admission_limit == 'instance':
+            overrides['max_active_uploads_total'] = '1'
+        for name, replacement in overrides.items():
             value, count = re.subn(rf'^{name}\s*=.*$', f'{name} = {replacement}', value, flags=re.MULTILINE)
             require(count == 1, 'fixture configuration key missing')
         config.write_text(value)
@@ -257,6 +272,8 @@ extendedKeyUsage = serverAuth
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     for name in ('anof', 'nginx', 'openssl', 'dist'): parser.add_argument('--' + name, required=True)
+    parser.add_argument('--upload-rate', type=int, default=0)
+    parser.add_argument('--admission-limit', choices=['default', 'user', 'instance'], default='default')
     args = parser.parse_args()
     def interrupted(_signal, _frame):
         raise RuntimeError('fixture interrupted')

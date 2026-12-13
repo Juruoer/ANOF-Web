@@ -2,11 +2,13 @@ import {ApiError, describeFailure, RECONCILE} from '../api/errors.ts';
 import {currentUser} from '../auth/protocol.ts';
 import {validateName} from '../drive/protocol.ts';
 import {bindUpload, BLOCK, bound, FILE_LIMIT, matchHead, now, offsetNumber, terminal} from './protocol.ts';
-import type {RecordValue, Upload} from './protocol.ts';
+import type {Binding, RecordValue, Upload} from './protocol.ts';
 import type {TransferApi} from './api.ts';
-import type {RecordStore} from './records.ts';
+import {RecordsFull, type RecordStore} from './records.ts';
 import type {HashFile} from './hash.ts';
 import type {LockRunner} from './locks.ts';
+
+export type Publication = Binding & {upload_id: string; space_id: string; parent_id: string};
 
 export interface Progress {
     client_upload_id?: string;
@@ -49,11 +51,27 @@ export class TransferStore {
     revision = 0;
     #work: Promise<void> = Promise.resolve();
     #scheduling = true;
-    #needsSchedule = false;
+    #preparing: {job: Job; controller: AbortController} | undefined;
+    #running = new Map<Job, {controller: AbortController; done: Promise<void>; patching?: boolean}>();
+    #pump?: Promise<void> | undefined;
+    #pumpController = new AbortController();
+    #wake?: (() => void) | undefined;
+    #limit = 1;
+    #chunk = BLOCK;
+    #retry?: ReturnType<typeof setTimeout> | undefined;
+    #blocked = '';
+    #delay = 0;
+    #policyUntil = 0;
+    #refreshPolicy: Promise<void> | undefined;
+    #controlBusy = false;
+    get busy(): boolean {
+        return this.#controlBusy || !!this.#pump || this.#running.size > 0;
+    }
     #command = false;
     #batch = false;
     #lifetime = new AbortController();
     #controlPending = false;
+    #checkingPriority: Job | undefined;
     #channel: BroadcastChannel | null = null;
     #notifyTimer: ReturnType<typeof setTimeout> | undefined;
     #owners = new Map<string, () => void>();
@@ -119,15 +137,17 @@ export class TransferStore {
 
     #show(item: Progress): void {
         if (!item.upload_id || this.progress.includes(item)) return;
-        const active = this.progress.filter(p => !p.terminal);
-        const room = Math.max(0, 31 - active.length);
-        const recent = room ? this.progress.filter(p => p.terminal).slice(-room) : [];
-        this.progress = [...recent, ...active, item];
+        this.progress = [...this.progress, item];
+        while (this.progress.length > 32) {
+            const oldest = this.progress.findIndex(p => p.terminal);
+            if (oldest < 0) break;
+            this.progress.splice(oldest, 1);
+        }
     }
 
     #files = new Map<string, File>();
     #active: Progress | null = null;
-    busy = false;
+
     notice = '';
     phase = '等待操作';
     hashed = 0;
@@ -150,7 +170,34 @@ export class TransferStore {
                 fn(name, kind);
     }
 
+    #published = new Set<string>();
     #listeners = new Set<() => void>();
+    #publicationListeners = new Set<(event: Publication) => void>();
+
+    onPublished(listener: (event: Publication) => void): () => void {
+        this.#publicationListeners.add(listener);
+        return () => this.#publicationListeners.delete(listener);
+    }
+
+    #publish(u: Upload, remote = false): void {
+        if (this.#dead || u.state !== 'COMPLETED' || u.result_deleted_at || this.#published.has(u.id)) return;
+        // The persisted terminal record handles older local duplicates.
+        if (this.#published.size >= 256) this.#published.delete(this.#published.values().next().value!);
+        this.#published.add(u.id);
+        const event = {...this.api.binding, upload_id: u.id, space_id: u.space_id, parent_id: u.parent_id};
+        for (const listener of this.#publicationListeners) listener(event);
+        if (!remote) this.#channel?.postMessage({published: u.id});
+    }
+
+    async #remotePublication(uploadId: string): Promise<void> {
+        if (!this.#publicationListeners.size || this.#published.has(uploadId)) return;
+        const listeners = [...this.#publicationListeners];
+        try {
+            const u = await this.api.get(uploadId, this.#lifetime.signal);
+            if (listeners.some(listener => this.#publicationListeners.has(listener))) this.#publish(u, true);
+        } catch { /* An unverified cross-tab hint cannot establish publication. */ }
+    }
+
     readonly api: TransferApi;
     readonly records: RecordStore;
     readonly hash: HashFile;
@@ -163,7 +210,11 @@ export class TransferStore {
         this.lock = lock;
         if (typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined') {
             this.#channel = new BroadcastChannel(`anof-uploads|${api.binding.instance_id}|${api.binding.user_id}`);
-            this.#channel.onmessage = () => {
+            this.#channel.onmessage = ({data}) => {
+                if (typeof data?.published === 'string') {
+                    void this.#remotePublication(data.published);
+                    return;
+                }
                 if (!this.#dead) {
                     this.revision++;
                     this.#emit();
@@ -195,8 +246,8 @@ export class TransferStore {
         space_id: string;
         id: string;
     }): void {
-        if (this.#dead || files.length + this.#fileCount() > 16 || !files.length)
-            throw Error('待传与暂停文件合计最多 16 个。');
+        if (this.#dead || !files.length)
+            throw Error('请选择上传文件。');
         const jobs = files.map(file => {
             if (!Number.isSafeInteger(file.size) || BigInt(file.size) > FILE_LIMIT)
                 throw Error('单文件上限为 1 TiB。');
@@ -208,8 +259,8 @@ export class TransferStore {
                 name: validateName(file.name)
             };
         });
-        this.queue.push(...jobs);
-        this.#needsSchedule = this.busy;
+        this.queue = this.queue.concat(jobs);
+        if (this.#blocked) this.#showPending();
         this.#scheduling = true;
         this.#emit();
     }
@@ -225,10 +276,6 @@ export class TransferStore {
         }, 500);
     }
 
-    #fileCount(): number {
-        return this.#files.size + this.queue.filter(j => !j.progress.client_upload_id || !this.#files.has(j.progress.client_upload_id)).length;
-    }
-
     retained(r: RecordValue): boolean {
         return this.#files.has(r.client_upload_id);
     }
@@ -240,13 +287,34 @@ export class TransferStore {
         return this.resume(r, file);
     }
 
+    get panelQueue(): Job[] {
+        // Preview the selection without displacing an active upload before verification.
+        const job = this.#checkingPriority;
+        if (!job || job.paused || !this.queue.includes(job)) return this.queue;
+        return [job, ...this.queue.filter(other => other !== job)];
+    }
+
+    canPrioritize(item: Progress): boolean {
+        if (item.terminal || item.state !== '等待上传' || this.#checkingPriority?.progress === item) return false;
+        // The first slots are already assigned, even while an old chunk is finishing.
+        let position = 0;
+        for (const job of this.queue) {
+            if (!job.record || job.paused) continue;
+            if (job.progress === item) return position >= this.#limit;
+            position++;
+        }
+        return false;
+    }
+
     async prioritize(job: Job): Promise<void> {
-        if (!this.queue.includes(job) || job.paused || !job.record)
+        if (!job.record || !this.canPrioritize(job.progress))
             throw Error('优先上传需要当前页的等待任务。');
         // 先验证目标任务；失败不会中断当前文件。
         if (this.#controlPending)
             throw new ApiError('busy');
         this.#controlPending = true;
+        this.#checkingPriority = job;
+        this.#emit();
         try {
             const controller = this.#lifetime;
             const digest = await this.hash(job.file, controller.signal, () => {
@@ -258,26 +326,16 @@ export class TransferStore {
             matchHead(u, await this.api.head(u.id, controller.signal));
             if (!['OPEN', 'CREATING'].includes(u.state))
                 throw Error(`${job.name}：优先上传需要等待状态，实际为 ${u.state}。`);
-            this.#command = true;
-            try {
-                const active = this.queue.find(j => j.progress === this.#active);
-                this.#controller.abort();
-                await this.#work;
-                if (active && !active.progress.terminal) {
-                    active.paused = false;
-                    active.verified = false;
-                    active.progress.state = '等待上传';
-                }
-                job.paused = false;
-                job.verified = true;
-                this.queue = [job, ...this.queue.filter(j => j !== job)];
-            } finally {
-                this.#command = false;
-                this.#emit();
-            }
+            if (this.#running.has(job) || job.paused || !this.queue.includes(job))
+                throw Error('任务状态已改变，请重新核对。');
+            if (!this.#scheduling || this.#dead) return;
+            job.verified = true;
+            this.queue = [job, ...this.queue.filter(j => j !== job)];
             void this.start();
         } finally {
+            this.#checkingPriority = undefined;
             this.#controlPending = false;
+            this.#emit();
         }
     }
 
@@ -285,10 +343,10 @@ export class TransferStore {
         job.paused = true;
         job.verified = false;
         job.progress.state = '已暂停';
-        if (job.progress === this.#active) {
-            this.#needsSchedule = true;
-            this.#controller.abort();
-        }
+        // Aborting fetch does not release the server's PATCH slot. Keep the
+        // worker until its in-flight chunk is confirmed and saved.
+        const worker = this.#running.get(job);
+        if (worker && !worker.patching) worker.controller.abort();
         this.#emit();
     }
 
@@ -307,6 +365,7 @@ export class TransferStore {
             throw new ApiError('busy');
         this.#controlPending = true;
         try {
+            await this.#running.get(job)?.done;
             const digest = await this.hash(job.file, this.#lifetime.signal, () => {
             });
             if (this.#dead || !this.queue.includes(job) || digest !== job.record.sha256)
@@ -316,6 +375,8 @@ export class TransferStore {
             matchHead(u, await this.api.head(u.id, this.#lifetime.signal));
             if (!['OPEN', 'CREATING'].includes(u.state))
                 throw Error(`${job.name}：继续上传需要可续传状态，实际为 ${u.state}。`);
+            // Continuing a paused file joins the tail. Only priority may displace a running job.
+            this.queue = [...this.queue.filter(j => j !== job), job];
             job.paused = false;
             job.verified = true;
             job.progress.state = '等待上传';
@@ -334,40 +395,22 @@ export class TransferStore {
             const job = this.queue.find(j => j.progress === item);
             if (!job)
                 throw Error('任务不在当前页面管理。');
-            job.paused = true;
-            if (this.isActive(item)) {
-                this.#controller.abort();
-                await this.#work;
-            }
-            if (item.client_upload_id)
-                throw Error('已存在创建责任，请先核对服务器。');
             this.removePending(job);
-            void this.start();
             return;
         }
-        const owned = this.queue.find(j => j.progress === item);
-        if (owned) {
-            owned.paused = true;
-            owned.verified = false;
-        }
-        if (this.#command)
+        if (this.#command || this.#controlBusy && this.#active !== item)
             throw new ApiError('busy');
         this.#command = true;
         try {
-            if (this.isActive(item)) {
+            const owned = this.queue.find(j => j.progress === item);
+            if (owned) {
+                this.pauseJob(owned);
+                await this.#running.get(owned)?.done;
+            } else if (this.#active === item) {
                 this.#controller.abort();
                 await this.#work;
-            } else if (this.busy) {
-                this.#controller.abort();
-                const active = this.queue.find(j => j.progress === this.#active);
-                await this.#work;
-                if (active && !active.paused) {
-                    active.verified = false;
-                    active.progress.state = '等待上传';
-                }
             }
-            await this.hideServer(item.upload_id, true);
-            if (this.notice !== '历史记录已隐藏。')
+            if (!await this.#hideServer(item.upload_id, true))
                 throw Error(this.notice || '取消未确认。');
             this.queue = this.queue.filter(j => j.progress !== item);
             this.#files.delete(item.client_upload_id!);
@@ -387,8 +430,12 @@ export class TransferStore {
     }[]> {
         if (items.length > 100)
             throw Error('批量操作最多 100 项。');
+        // Preserve the queue order even if history is sorted by a different field.
+        if (action === 'start') {
+            const order = new Map(this.queue.map((j, i) => [j.progress, i]));
+            items = [...items].sort((a, b) => (order.get(a) ?? Infinity) - (order.get(b) ?? Infinity));
+        }
         this.#batch = true;
-        this.#scheduling = false;
         const results: {
             name: string;
             message: string;
@@ -400,7 +447,7 @@ export class TransferStore {
                     if (job)
                         this.pauseJob(job);
                 }
-                await this.#work;
+                await Promise.all([...this.#running].filter(([j]) => items.includes(j.progress)).map(([, task]) => task.done));
             }
             for (const item of items) {
                 if (this.#dead)
@@ -414,7 +461,6 @@ export class TransferStore {
                         if (!job?.paused)
                             throw Error('跳过：任务不是当前页已暂停任务。');
                         await this.continueJob(job);
-                        this.#scheduling = false;
                     } else
                         await this.cancelItem(item);
                     results.push({name: item.name, message: '操作已确认。'});
@@ -424,19 +470,19 @@ export class TransferStore {
             }
         } finally {
             this.#batch = false;
-            this.#scheduling = true;
             this.#emit();
-            if (action === 'start')
-                void this.start();
+            void this.start();
         }
         return results;
     }
 
     removePending(job: Job): void {
-        if (job.progress === this.#active && this.busy)
+        if (job.record || job.progress.client_upload_id)
             throw Error('请先暂停当前任务。');
+        if (this.#preparing?.job === job) this.#preparing.controller.abort();
         this.queue = this.queue.filter(j => j !== job);
         this.progress = this.progress.filter(p => p !== job.progress);
+        if (!this.queue.some(j => !j.record)) this.#unblock();
         this.#emit();
     }
 
@@ -454,8 +500,13 @@ export class TransferStore {
         await this.continueRetained(r);
     }
 
-    hideServer(uploadId: string, cancelFirst = false): Promise<void> {
-        return this.#run(async (signal) => {
+    async hideServer(uploadId: string, cancelFirst = false): Promise<void> {
+        await this.#hideServer(uploadId, cancelFirst);
+    }
+
+    async #hideServer(uploadId: string, cancelFirst: boolean): Promise<boolean> {
+        let hidden = false;
+        await this.#run(async (signal) => {
             let u = await this.api.get(uploadId, signal);
             await this.lock({...this.api.binding, client_upload_id: u.client_upload_id}, async () => {
                 if (cancelFirst && (await this.foreignOwners([u.client_upload_id])).has(u.client_upload_id))
@@ -496,14 +547,16 @@ export class TransferStore {
                     if (!checked.history_hidden_at)
                         throw error;
                 }
-                this.notice = '历史记录已隐藏。';
+                hidden = true;
+                this.notice = cancelFirst ? '上传任务已取消' : '历史记录已隐藏。';
                 this.#notify();
             });
         });
+        return hidden;
     }
 
     isActive(item: Progress): boolean {
-        return this.#active === item;
+        return this.#active === item || [...this.#running.keys()].some(j => j.progress === item);
     }
 
     get pending(): boolean {
@@ -514,15 +567,17 @@ export class TransferStore {
         if (this.busy)
             return;
         const removed = new Set(this.queue.map(j => j.progress));
+        this.#unblock();
         this.queue = [];
         this.progress = this.progress.filter(p => !removed.has(p));
         this.#emit();
     }
 
     pause(): void {
-        this.#scheduling = false;
-        this.queue = this.queue.filter(job => job.record || job.progress === this.#active);
+        this.#stop();
+        this.#showPending();
         for (const job of this.queue) {
+            if (!job.record) continue;
             job.paused = true;
             job.verified = false;
             job.progress.state = '已暂停';
@@ -532,7 +587,16 @@ export class TransferStore {
         this.#emit();
     }
 
+    #stop(): void {
+        this.#scheduling = false;
+        this.#unblock();
+        this.#pumpController.abort();
+        for (const task of this.#running.values()) task.controller.abort();
+        this.#wake?.();
+    }
+
     destroy(): void {
+        this.#stop();
         this.#dead = true;
         this.#lifetime.abort();
         clearTimeout(this.#notifyTimer);
@@ -546,6 +610,8 @@ export class TransferStore {
         this.current = null;
         this.#listeners.clear();
         this.#outcomes.clear();
+        this.#publicationListeners.clear();
+        this.#published.clear();
     }
 
     async #identity(signal: AbortSignal): Promise<void> {
@@ -559,6 +625,7 @@ export class TransferStore {
         const saved = u && terminal(u.state)
             ? (await this.records.list(this.api.binding)).find(value => value.client_upload_id === r.client_upload_id)
             : undefined;
+        if (u && !terminal(r.state) && saved && !terminal(saved.state)) this.#publish(u);
         const localTime = now();
         const updated = saved && terminal(saved.state) ? saved.updated_at
             : terminal(r.state) ? r.updated_at : localTime < r.updated_at ? r.updated_at : localTime;
@@ -574,16 +641,20 @@ export class TransferStore {
         await this.records.put(next);
         if (u)
             this.#notify();
-        if (u && this.#active && saved?.state !== u.state && r.state !== u.state) {
+        const job = this.queue.find(j => j.progress.client_upload_id === next.client_upload_id);
+        if (u && (job || this.#active) && saved?.state !== u.state && r.state !== u.state) {
             if (u.state === 'COMPLETED')
                 this.#outcome(u.name, 'success');
             else if (u.state === 'FAILED' || u.state === 'EXPIRED')
                 this.#outcome(u.name, 'error');
         }
-        const job = this.queue.find(j => j.progress.client_upload_id === next.client_upload_id);
         if (job && next.upload_id)
             job.record = next;
         if (terminal(next.state)) {
+            if ((job || saved && !terminal(saved.state)) && ['USER_ACTIVE', 'LOCAL'].includes(this.#blocked)) {
+                this.#unblock();
+                void this.start();
+            }
             this.#release(next.client_upload_id);
             this.queue = this.queue.filter(j => j !== job);
         }
@@ -597,7 +668,18 @@ export class TransferStore {
                     p.state = u.state === 'COMPLETED' ? '上传完成' : u.state === 'CANCELLED' ? '已取消' : '上传失败';
             }
         }
+        if (u && terminal(u.state) && this.progress.length > 32) {
+            const oldest = this.progress.findIndex(p => p.terminal);
+            if (oldest >= 0) this.progress.splice(oldest, 1);
+        }
         return next;
+    }
+
+    #reflect(r: RecordValue, u: Upload): void {
+        if (!this.#running.size || this.#active?.client_upload_id === r.client_upload_id) {
+            this.current = u;
+            this.confirmed = u.offset;
+        }
     }
 
     async #read(r: RecordValue, signal: AbortSignal): Promise<Upload> {
@@ -614,23 +696,22 @@ export class TransferStore {
         }
         bindUpload(u, r);
         matchHead(u, await this.api.head(u.id, signal));
-        this.current = u;
-        this.confirmed = u.offset;
+        this.#reflect(r, u);
         this.#emit();
         return u;
     }
 
     #run(action: (signal: AbortSignal) => Promise<void>): Promise<void> {
-        if (this.busy || this.#dead)
+        if (this.#controlBusy || this.#dead)
             return Promise.reject(new ApiError('busy'));
         this.#work = this.#execute(action);
         return this.#work;
     }
 
     async #execute(action: (signal: AbortSignal) => Promise<void>): Promise<void> {
-        if (this.busy || this.#dead)
+        if (this.#controlBusy || this.#dead)
             throw new ApiError('busy');
-        this.busy = true;
+        this.#controlBusy = true;
         this.notice = '';
         this.#controller = new AbortController();
         const signal = this.#controller.signal;
@@ -646,156 +727,265 @@ export class TransferStore {
                 this.#outcome(this.#active.name, 'warning');
         } finally {
             this.revision++;
-            this.busy = false;
+            this.#controlBusy = false;
             this.#emit();
             this.#active = null;
+            this.#wake?.();
+        }
+    }
+
+    get registrationPaused(): boolean {
+        return !this.#scheduling && !this.#dead;
+    }
+
+    #showPending(): void {
+        const visible = new Set(this.progress);
+        for (const job of this.queue) {
+            if (job.record || job.progress.client_upload_id) continue;
+            job.progress.state = '待登记';
+            if (!visible.has(job.progress)) this.progress.push(job.progress);
+        }
+    }
+
+    #unblock(): void {
+        clearTimeout(this.#retry);
+        this.#retry = undefined;
+        this.#blocked = '';
+    }
+
+    get capacityNotice(): string {
+        if (this.#blocked.endsWith('_RECORDS')) return '上传记录已满，请等待历史清理或联系管理员。';
+        return this.#blocked === 'LOCAL' ? new RecordsFull().message : '';
+    }
+
+    #defer(reason: string): void {
+        if (this.#dead || !this.#scheduling || !this.queue.some(j => !j.record)) return;
+        this.#blocked = reason;
+        this.#showPending();
+        const records = reason.endsWith('_RECORDS');
+        const minimum = records ? 60000 : reason === 'USER_ACTIVE' ? 3000 : 10000;
+
+        this.#delay = Math.min(records ? 300000 : 60000, Math.max(minimum, this.#delay * 2));
+        this.#retry = setTimeout(() => {
+            this.#unblock();
+            void this.start();
+        }, this.#delay);
+        this.#emit();
+    }
+
+    #policy(signal: AbortSignal): Promise<void> {
+        if (this.#refreshPolicy) return this.#refreshPolicy;
+        this.#refreshPolicy = this.#loadPolicy(signal).finally(() => { this.#refreshPolicy = undefined; });
+        return this.#refreshPolicy;
+    }
+
+    async #loadPolicy(signal: AbortSignal): Promise<void> {
+        const policy = await this.api.policy(signal).catch(() => ({limit: 1, rate: 0}));
+        signal.throwIfAborted();
+        const increased = policy.limit > this.#limit;
+        this.#limit = policy.limit;
+        this.#policyUntil = performance.now() + 15000;
+        // Budget at most four seconds of the account's shared rate per chunk.
+        this.#chunk = policy.rate ? Math.min(BLOCK, Math.floor(policy.rate * 1024 * 4 / policy.limit)) : BLOCK;
+        // A worker may be the only caller refreshing policy while the pump sleeps.
+        if (increased) {
+            if (this.#preparing) this.#dispatch();
+            this.#wake?.();
         }
     }
 
     async start(): Promise<void> {
-        if (this.busy || this.#dead || this.#command || this.#batch || !this.#scheduling || !this.queue.some(j => !j.paused))
-            return;
-        this.#work = this.#run(async (signal) => {
-            await this.#prepare(signal);
-            while (this.queue.some(j => j.record && !j.paused)) {
-                signal.throwIfAborted();
-                const job = this.queue.find(j => j.record && !j.paused)!;
-                this.#active = job.progress;
-                this.current = null;
-                this.confirmed = '0';
-                this.hashed = 0;
-                try {
-                    await this.lock(job.record!, async () => {
-                        if (!job.verified) {
-                            const sha = await this.hash(job.file, signal, n => {
-                                this.hashed = n;
-                                this.#emit();
-                            });
-                            if (sha !== job.record!.sha256)
-                                throw Error('原文件验证失败。');
-                        }
-                        const u = await this.#read(job.record!, signal);
-                        job.record = await this.#save(job.record!, u);
-                        await this.#continue(job.record!, u, job.file, signal);
-                    });
-                } catch (e) {
-                    job.verified = false;
-                    if (signal.aborted)
-                        throw e;
-                    await this.#reconcileFailure(job.record!, signal);
-                    this.notice = e instanceof ApiError ? describeFailure(e) : e instanceof Error ? e.message : describeFailure(e);
-                    this.#outcome(job.name, 'warning');
-                }
-                if (job.progress.terminal) {
-                    this.queue = this.queue.filter(j => j !== job);
-                } else {
-                    job.paused = true;
-                    job.verified = false;
-                    job.progress.state = '已暂停';
-                }
-                this.#active = null;
-                this.#emit();
-                await this.#prepare(signal);
-            }
+        if (this.#pump) {
+            this.#wake?.();
+            return this.#pump;
+        }
+        if (this.#dead || this.#command || this.#batch || !this.#scheduling || !this.queue.some(j => !j.paused && (j.record || !this.#blocked))) return;
+        this.notice = '';
+        this.#pumpController = new AbortController();
+        const signal = this.#pumpController.signal;
+        this.#pump = this.#drain(signal).catch(e => {
+            if (signal.aborted) return;
+            this.notice = e instanceof ApiError ? describeFailure(e) : e.message;
+            this.#scheduling = false;
+            this.#showPending();
+        }).finally(() => {
+            this.#pump = undefined;
+            this.#emit();
+            if (this.queue.some(j => !j.paused && (j.record || !this.#blocked))) void this.start();
         });
-        await this.#work;
-        const schedule = this.#needsSchedule;
-        this.#needsSchedule = false;
-        if (schedule && this.#scheduling && !this.#command && !this.#dead && this.queue.some(j => !j.paused))
-            void this.start();
+        return this.#pump;
     }
 
-    async #prepare(signal: AbortSignal): Promise<void> {
-        const previous = {active: this.#active, current: this.current, confirmed: this.confirmed, hashed: this.hashed};
-        try {
-            // 每个文件完整摘要、持久创建责任和服务器接纳均先于负载调度。
-            for (const job of [...this.queue].filter(j => !j.record && !j.paused)) {
-                signal.throwIfAborted();
-                // 已接纳的任务占用服务端活动槽；其余选择保留在本页，待腾出名额再首次创建。
-                if (this.progress.filter(p => !p.terminal).length >= 8) break;
-                this.#active = job.progress;
-                this.current = null;
-                this.confirmed = '0';
-                this.hashed = 0;
-                const key = {...this.api.binding, client_upload_id: crypto.randomUUID()};
-                try {
-                    await this.lock(key, async () => {
-                        const sha256 = await this.hash(job.file, signal, n => {
-                            this.hashed = n;
-                            this.#emit();
-                        });
-                        signal.throwIfAborted();
-                        const time = now();
-                        let r: RecordValue = {
-                            ...key,
-                            record_version: 1,
-                            upload_id: null,
-                            space_id: job.space_id,
-                            parent_id: job.parent_id,
-                            name: job.name,
-                            size: String(job.file.size),
-                            sha256,
-                            confirmed_offset: '0',
-                            state: 'INITIAL',
-                            created_at: time,
-                            updated_at: time
-                        };
-                        await this.#own(key.client_upload_id);
-                        await this.#save(r);
-                        signal.throwIfAborted();
-                        job.progress.client_upload_id = r.client_upload_id;
-                        this.#files.set(r.client_upload_id, job.file);
-                        r = await this.#save({...r, state: 'UNCERTAIN'});
-                        signal.throwIfAborted();
-                        try {
-                            const u = await this.api.create(r, signal);
-                            job.record = await this.#save(r, u);
-                            job.verified = true;
-                            job.progress.upload_id = u.id;
-                            job.progress.state = '等待上传';
-                            this.#show(job.progress);
-                            this.revision++;
-                            this.#active = null;
-                            this.#emit();
-                        } catch (e) {
-                            if (e instanceof ApiError && e.kind === 'rejected') {
-                                await this.records.remove(r);
-                            } else {
-                                await this.#reconcileFailure(r, signal);
-                                if (job.record?.upload_id) {
-                                    job.progress.upload_id = job.record.upload_id;
-                                    this.#show(job.progress);
-                                }
-                            }
-                            throw e;
-                        }
-                    });
-                } catch (e) {
-                    job.paused = true;
-                    job.progress.state = '已暂停';
-                    if (!job.record) {
-                        this.queue = this.queue.filter(j => j !== job);
-                        this.#release(key.client_upload_id);
-                    }
-                    if (signal.aborted) throw e;
-                    this.notice = e instanceof ApiError ? describeFailure(e) : e instanceof Error ? e.message : describeFailure(e);
-                    this.#outcome(`${job.name}（${this.notice}）`, 'warning');
-                }
+    async #drain(signal: AbortSignal): Promise<void> {
+        await this.#identity(signal);
+        await this.#policy(signal);
+        let slots = 0;
+        while (this.#scheduling) {
+            if (this.#command || this.#batch || this.#active) {
+                await new Promise<void>(resolve => { this.#wake = resolve; });
+                this.#wake = undefined;
+                continue;
             }
+            if (performance.now() >= this.#policyUntil) await this.#policy(signal);
+            signal.throwIfAborted();
+            this.#dispatch();
+            const job = this.queue.find(j => !j.paused && !j.record);
+            if (job && !this.#blocked) {
+                if (!slots) {
+                    // Counts can be stale. Only POST can confirm admission.
+                    const capacity = await this.api.capacity(signal).catch(() => null);
+                    signal.throwIfAborted();
+                    if (!this.queue.includes(job)) continue;
+                    if (capacity) {
+                        const records = capacity.recordLimit ? capacity.recordLimit - Number(capacity.records) : Infinity;
+                        const active = capacity.activeLimit - Number(capacity.active);
+                        if (records <= 0 || active <= 0) {
+                            this.#defer(records <= 0 ? 'USER_RECORDS' : 'USER_ACTIVE');
+                            continue;
+                        }
+                        slots = Math.min(active, records, 32);
+                    } else slots = 1;
+                }
+                const controller = new AbortController();
+                this.#preparing = {job, controller};
+                try {
+                    await this.#register(job, AbortSignal.any([signal, controller.signal]));
+                } finally {
+                    this.#preparing = undefined;
+                }
+                slots = this.#blocked ? 0 : slots - 1;
+                continue;
+            }
+            if (!this.#running.size) break;
+            await new Promise<void>(resolve => { this.#wake = resolve; });
+            this.#wake = undefined;
+        }
+        await Promise.all([...this.#running.values()].map(task => task.done));
+    }
+
+    #dispatch(): void {
+        if (this.#dead || !this.#scheduling || this.#command || this.#batch || this.#active) return;
+        for (const job of this.queue) {
+            if (this.#running.size >= this.#limit) break;
+            if (!job.record || job.paused || this.#preparing?.job === job || this.#running.has(job)) continue;
+            const controller = new AbortController();
+            const done = Promise.resolve().then(() => this.#send(job, controller.signal)).finally(() => {
+                this.#running.delete(job);
+                if (!job.progress.terminal && job.progress.state !== '等待上传') this.pauseJob(job);
+                this.revision++;
+                this.#emit();
+                // Admission can still be hashing a later file when a payload slot opens.
+                if (this.#preparing && performance.now() < this.#policyUntil) this.#dispatch();
+                this.#wake?.();
+            });
+            this.#running.set(job, {controller, done});
+            job.progress.state = '正在上传';
+            this.#emit();
+        }
+    }
+
+    async #send(job: Job, signal: AbortSignal): Promise<void> {
+        try {
+            await this.lock(job.record!, async () => {
+                signal.throwIfAborted();
+                if (!job.verified) {
+                    const sha = await this.hash(job.file, signal, n => { job.progress.hashed = n; });
+                    if (sha !== job.record!.sha256) throw Error('原文件验证失败。');
+                }
+                try {
+                    const u = await this.#read(job.record!, signal);
+                    const saved = await this.#save(job.record!, u);
+                    await this.#continue(saved, u, job.file, signal);
+                } catch (e) {
+                    await this.#reconcileFailure(job.record!, signal);
+                    throw e;
+                }
+            });
+        } catch (e) {
+            if (signal.aborted) return;
+            this.notice = e instanceof Error && !(e instanceof ApiError) ? e.message : describeFailure(e);
+            if (!job.progress.terminal) this.#outcome(job.name, 'warning');
+        }
+    }
+
+    async #register(job: Job, signal: AbortSignal): Promise<void> {
+        const key = {...this.api.binding, client_upload_id: crypto.randomUUID()};
+        let attempted = false;
+        try {
+            await this.lock(key, async () => {
+                const sha256 = await this.hash(job.file, signal, n => { job.progress.hashed = n; });
+                signal.throwIfAborted();
+                if (!this.queue.includes(job)) return;
+                const time = now();
+                let r: RecordValue = {
+                    ...key, record_version: 1, upload_id: null, space_id: job.space_id,
+                    parent_id: job.parent_id, name: job.name, size: String(job.file.size),
+                    sha256, confirmed_offset: '0', state: 'INITIAL', created_at: time, updated_at: time
+                };
+                job.progress.client_upload_id = r.client_upload_id;
+                await this.#own(r.client_upload_id);
+                signal.throwIfAborted();
+                await this.#save(r);
+                this.#files.set(r.client_upload_id, job.file);
+                try {
+                    signal.throwIfAborted();
+                    r = await this.#save({...r, state: 'UNCERTAIN'});
+                    signal.throwIfAborted();
+                } catch (e) {
+                    // No POST has been attempted. Release only this unused key.
+                    await this.records.remove(r);
+                    throw e;
+                }
+                try {
+                    attempted = true;
+                    const u = await this.api.create(r, signal);
+                    job.record = await this.#save(r, u);
+                    job.verified = true;
+                    job.progress.upload_id = u.id;
+                    job.progress.state = '等待上传';
+                } catch (e) {
+                    if (e instanceof ApiError && e.kind === 'rejected') {
+                        await this.records.remove(r);
+                    } else {
+                        await this.#reconcileFailure(r, signal);
+                        if (job.record?.upload_id) job.progress.upload_id = job.record.upload_id;
+                    }
+                    throw e;
+                }
+            });
+            this.#delay = 0;
+        } catch (e) {
+            if (!job.record) {
+                this.#release(key.client_upload_id);
+                delete job.progress.client_upload_id;
+                if (e instanceof RecordsFull || (e instanceof ApiError && e.kind === 'rejected' &&
+                    e.status === 429 && e.code === 'UPLOAD_LIMIT_REACHED')) {
+                    this.#defer(e instanceof RecordsFull ? 'LOCAL' : e.reason || 'INSTANCE_ACTIVE');
+                    return;
+                }
+                if (signal.aborted && job.progress.state === '待登记' && !this.#scheduling && !this.#dead && !attempted) return;
+                this.queue = this.queue.filter(j => j !== job);
+                this.progress = this.progress.filter(p => p !== job.progress);
+                this.#emit();
+            } else if (!job.progress.terminal) this.pauseJob(job);
+            if (signal.aborted) return;
+            const rejected = e instanceof ApiError && e.kind === 'rejected';
+            const reason = rejected && e.code === 'STORAGE_BUDGET_EXCEEDED'
+                ? '实例存储预算不足。待清理的文件和上传预留也占用预算，请联系管理员核对。'
+                : e instanceof Error && !(e instanceof ApiError) ? e.message : describeFailure(e);
+            this.#outcome(`${job.name}（${reason}）`, rejected ? 'error' : 'warning');
         } finally {
-            if (!this.#dead) {
-                this.#active = previous.active;
-                this.current = previous.current;
-                this.confirmed = previous.confirmed;
-                this.hashed = previous.hashed;
+            if (job.progress.upload_id && !this.#dead) {
+                this.#show(job.progress);
+                this.revision++;
                 this.#emit();
             }
         }
     }
 
     async resume(r: RecordValue, file: File): Promise<void> {
-        if (this.busy)
-            throw Error('请等待当前操作结束后继续恢复。');
+        if (this.queue.some(j => j.progress.client_upload_id === r.client_upload_id && !j.paused))
+            throw Error('当前文件已在上传队列中。');
         this.#scheduling = true;
         await this.#run(signal => this.lock(r, async () => {
             this.current = null;
@@ -810,12 +1000,11 @@ export class TransferStore {
                 state: '等待核对'
             };
 
-            if (!this.#files.has(r.client_upload_id) && this.#fileCount() >= 16)
-                throw Error('本页保留文件已达上限。');
             if (!bound(r, this.api.binding))
                 throw Error('恢复记录不属于当前身份。');
             if (String(file.size) !== r.size)
                 throw Error('重新选择的文件长度不同，拒绝恢复。');
+            if (!this.#pump) await this.#policy(signal);
             this.phase = '正在重新计算完整 SHA-256';
             this.hashed = 0;
             this.#emit();
@@ -835,7 +1024,15 @@ export class TransferStore {
                 this.#active.upload_id = u.id;
                 this.#show(this.#active);
                 const saved = await this.#save(r, u);
-                await this.#continue(saved, u, file, signal);
+                if (this.#pump && (u.state === 'OPEN' || u.state === 'CREATING')) {
+                    const progress = this.#active;
+                    this.#active = null;
+                    progress.state = '等待上传';
+                    progress.confirmed = u.offset;
+                    this.queue = this.queue.filter(j => j.progress !== progress);
+                    this.queue.push({record: saved, file, progress, name: r.name, space_id: r.space_id,
+                        parent_id: r.parent_id, verified: true});
+                } else await this.#continue(saved, u, file, signal);
             } catch (error) {
                 await this.#reconcileFailure(r, signal);
                 throw error;
@@ -843,29 +1040,68 @@ export class TransferStore {
         }));
     }
 
+    async #patch(job: Job | undefined, u: Upload, body: Blob, signal: AbortSignal): Promise<string> {
+        const worker = job && this.#running.get(job);
+        if (worker) worker.patching = true;
+        try {
+            return await this.api.patch(u, body, signal);
+        } finally {
+            if (worker) worker.patching = false;
+        }
+    }
+
     async #continue(r: RecordValue, initial: Upload, file: File, signal: AbortSignal): Promise<void> {
         let u = initial;
-        this.current = u;
-        this.confirmed = u.offset;
+        this.#reflect(r, u);
         this.#emit();
+        let retries = 0;
         if (u.state === 'OPEN') {
             while (BigInt(u.offset) < BigInt(u.length)) {
                 signal.throwIfAborted();
-                if (this.queue.some(j => !j.record && !j.paused))
-                    await this.#prepare(signal);
-                signal.throwIfAborted();
+                if (performance.now() >= this.#policyUntil) {
+                    await this.#policy(this.#running.size ? this.#pumpController.signal : signal);
+                    signal.throwIfAborted();
+                }
+                // Yield on a confirmed chunk boundary for priority changes and reduced limits.
+                // The first limit eligible jobs own the slots. Promoting one file
+                // pushes the last slot holder to the front of the waiting queue.
+                const eligible = this.queue.filter(j => j.record && !j.paused);
+                const index = eligible.findIndex(j => j.record?.upload_id === u.id);
+                if (index >= this.#limit) {
+                    eligible[index]!.progress.state = '等待上传';
+                    return;
+                }
+                const job = eligible[index];
                 const start = offsetNumber(u.offset);
-                const end = Math.min(start + BLOCK, start + u.max_patch_bytes, file.size);
+                const end = Math.min(start + this.#chunk, start + u.max_patch_bytes, file.size);
                 r = await this.#save({...r, state: 'UNCERTAIN'});
                 signal.throwIfAborted();
                 this.phase = '正在发送分块（以服务器确认偏移为准）';
                 this.#emit();
-                const offset = await this.api.patch(u, file.slice(start, end), signal);
-                u = {...u, offset};
-                this.current = u;
-                this.confirmed = offset;
-                this.#emit();
+                try {
+                    const offset = await this.#patch(job, u, file.slice(start, end), signal);
+                    u = {...u, offset};
+                    retries = 0;
+                } catch (e) {
+                    if (job?.paused || !(e instanceof ApiError) || retries >= 3) throw e;
+                    const limited = e.status === 429 && e.code === 'UPLOAD_CONCURRENCY_LIMIT_REACHED';
+                    const busy = e.status === 409 && e.code === 'UPLOAD_BUSY';
+                    const unavailable = e.status === 503 && e.code === 'TEMPORARILY_UNAVAILABLE';
+                    if (!limited && !busy && !unavailable) throw e;
+                    // A previous PATCH can still occupy its server slot during handoff.
+                    // Reconcile and try that slot once before reducing parallelism.
+                    if (limited && retries > 0) this.#limit = Math.max(1, this.#limit - 1);
+                    await wait(500 * 2 ** retries++, signal);
+                    u = await this.#read(r, signal);
+                    r = await this.#save(r, u);
+                    if (u.state !== 'OPEN') return;
+                    continue;
+                }
+                this.#reflect(r, u);
                 r = await this.#save(r, u);
+                this.#emit();
+                // A pause on the final chunk must also defer publication.
+                if (job?.paused) return;
             }
             signal.throwIfAborted();
             r = await this.#save({...r, state: 'UNCERTAIN'});
@@ -874,20 +1110,19 @@ export class TransferStore {
             r = await this.#save(r, u);
         }
         const creating = u.state === 'CREATING';
-        await this.#poll(r, u, signal);
-        const checked = this.current as Upload | null;
+        const checked = await this.#poll(r, u, signal);
         if (creating && checked?.state === 'OPEN') {
             const saved = await this.#save(r, checked);
             await this.#continue(saved, checked, file, signal);
         }
     }
 
-    async #poll(r: RecordValue, initial: Upload, signal: AbortSignal): Promise<void> {
+    async #poll(r: RecordValue, initial: Upload, signal: AbortSignal): Promise<Upload> {
         let u = initial;
         const deadline = performance.now() + 60000;
         for (let attempt = 0; (['CREATING', 'VERIFYING', 'COMMITTING'].includes(u.state) || (u.state === 'READY' && u.last_error === null)) && attempt < 20 && performance.now() < deadline; attempt++) {
             this.phase = '服务器已接纳，尚未确认上传';
-            this.current = u;
+            if (this.#active?.client_upload_id === r.client_upload_id) this.current = u;
             this.#emit();
             await wait(500, signal);
             const remaining = Math.max(1, Math.floor(deadline - performance.now()));
@@ -895,12 +1130,12 @@ export class TransferStore {
             bindUpload(u, r);
             r = await this.#save(r, u);
         }
-        this.current = u;
-        this.confirmed = u.offset;
+        this.#reflect(r, u);
         if (u.state === 'READY' && u.last_error)
             this.#outcome(u.name, 'error');
         this.phase = u.state === 'COMPLETED' ? (u.result_deleted_at ? '历史结果已删除，不会重新上传' : '上传已确认') : u.state === 'READY' && u.last_error !== null ? '等待用户选择目标并明确再次完成' : terminal(u.state) ? `上传已终止：${u.state}` : '仍待服务器处理，请稍后明确检查';
         this.#emit();
+        return u;
     }
 
     async #reconcileFailure(r: RecordValue, signal: AbortSignal): Promise<void> {

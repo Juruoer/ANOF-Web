@@ -82,27 +82,62 @@ test('administrator invitation handover, revocation and enable/disable invalidat
   await request(memberPage, '/api/v1/users/me', 'GET', undefined, undefined, 401);
 });
 
+test('profile and resource management distinguish inheritance from unlimited rates', async ({page, site}) => {
+  await login(page,site.origin);
+  const capacity = page.getByText('上传登记容量',{exact:true});
+  await expect(capacity).toBeVisible();
+  await capacity.focus();
+  await expect(page.getByRole('tooltip').filter({hasText:'待登记'})).toBeVisible();
+  await expect(page.getByText('上传记录总数')).toHaveCount(0);
+  await expect(page.getByText(/实例上限 不限/)).toHaveCount(0);
+  const user = await member(page,site);
+  await open(page);
+  await rowAction(page,memberRow(page),'资源管理');
+  const dialog = page.getByRole('dialog',{name:/资源管理/});
+  await expect(dialog.getByLabel('上传并发',{exact:true})).toHaveAttribute('placeholder','默认');
+  await dialog.getByLabel('上传并发',{exact:true}).fill('3');
+  await dialog.getByLabel('下载并发',{exact:true}).fill('1');
+  await dialog.getByLabel('上传速率',{exact:true}).fill('0');
+  await dialog.getByRole('button',{name:'确认',exact:true}).click();
+  await expect(dialog).toBeHidden();
+  const path = '/api/v1/admin/users/' + user.id;
+  expect((await request(page,path+'/upload-concurrency')).body.override).toBe(3);
+  expect((await request(page,path+'/download-concurrency')).body.override).toBe(1);
+  expect((await request(page,path+'/transfer-rates')).body.override).toEqual({upload_kib_s:0,download_kib_s:null});
+  await page.getByRole('menuitem',{name:'空间管理',exact:true}).click();
+  await page.getByRole('button',{name:'修改实例默认速率'}).click();
+  await page.getByLabel('下载速率',{exact:true}).fill('256');
+  await page.getByRole('dialog').getByRole('button',{name:'确认',exact:true}).click();
+  await expect(page.getByRole('dialog')).toBeHidden();
+  expect((await request(page,path+'/transfer-rates')).body.effective.download_kib_s).toBe(256);
+});
+
 test('administrator manages private/public/contribution quotas and physical budget without private file access', async ({ page, site }) => {
   await login(page, site.origin); const user = await member(page, site); await open(page);
   await expect(admin(page).locator('img')).toHaveCount(0);
   let privateNodeReads = 0; page.on('request', r => { if (/\/api\/v1\/nodes\//u.test(r.url())) privateNodeReads++; });
-  await rowAction(page,memberRow(page),'私有空间配额');
-  await ensureLimits(page,false);await admin(page).getByLabel('字节上限', { exact: true }).fill('2097152');
-  await ensureLimits(page,false);await admin(page).getByLabel('节点上限', { exact: true }).fill('200');
+  const personal = page.getByRole('group',{name:/个人空间配额/});
+  const contribution = page.getByRole('group',{name:/公共空间贡献配额/});
+  await rowAction(page,memberRow(page),'资源管理');
+  await ensureLimits(page,false);await personal.getByLabel('字节上限', { exact: true }).fill('2097152');
+  await ensureLimits(page,false);await personal.getByLabel('节点上限', { exact: true }).fill('200');
   await admin(page).getByRole('button', { name: '确认', exact: true }).click();
-  await expect(notice(page, '配额上限已更新')).toContainText('配额上限已更新');
+  await expect(notice(page, '用户资源已更新')).toContainText('用户资源已更新');
   const detail = (await request(page, `/api/v1/admin/users/${user.id}`)).body;
   const privateQuota = await request(page, `/api/v1/admin/spaces/${detail.private_space_id}/quota`);
   expect(privateQuota.body.quota.limit).toEqual({ bytes: '2097152', nodes: '200' });
-  await ensureLimits(page,false);await admin(page).getByLabel('节点上限', { exact: true }).fill('0');
+  await ensureLimits(page,false);await personal.getByLabel('节点上限', { exact: true }).fill('0');
   await admin(page).getByRole('button', { name: '确认', exact: true }).click();
   await expect(notice(page, '低于当前已用加预留')).toContainText('低于当前已用加预留');
-  await ensureLimits(page,false);await expect(admin(page).getByLabel('节点上限', { exact: true })).toHaveValue('200');await closeDialogs(page);
-  await rowAction(page,memberRow(page),'公共贡献配额');
-  await ensureLimits(page,false);await admin(page).getByLabel('字节上限', { exact: true }).fill('1048576');
-  await ensureLimits(page,false);await admin(page).getByLabel('节点上限', { exact: true }).fill('15');
+  await closeDialogs(page);
+  await ensureLimits(page,false);
+  await expect(personal.getByLabel('节点上限', { exact: true })).toHaveValue('200');
+  await closeDialogs(page);
+  await rowAction(page,memberRow(page),'资源管理');
+  await ensureLimits(page,false);await contribution.getByLabel('字节上限', { exact: true }).fill('1048576');
+  await ensureLimits(page,false);await contribution.getByLabel('节点上限', { exact: true }).fill('15');
   await admin(page).getByRole('button', { name: '确认', exact: true }).click();
-  await expect(notice(page, '配额上限已更新')).toContainText('配额上限已更新');
+  await expect(notice(page, '用户资源已更新')).toContainText('用户资源已更新');
   await page.locator('.sidebar').getByRole('menuitem', { name: '空间管理', exact: true }).click();
   await expect(page.getByRole('heading', {name:'空间管理', exact:true})).toBeVisible();
   await ensureLimits(page,false);await admin(page).getByLabel('字节上限', { exact: true }).fill('2097152');
@@ -129,15 +164,17 @@ test('administrator manages private/public/contribution quotas and physical budg
 
 test('administrator 412 refresh requires a new decision; lost budget response is never replayed', async ({ page, site }) => {
   await login(page, site.origin); const user = await member(page, site); await open(page);
-  await rowAction(page,memberRow(page),'私有空间配额');
+  await rowAction(page,memberRow(page),'资源管理');
+  const personal = page.getByRole('group',{name:/个人空间配额/});
+  await expect(personal).toBeVisible();
   const detail=(await request(page,`/api/v1/admin/users/${user.id}`)).body;
   const path=`/api/v1/admin/spaces/${detail.private_space_id}/quota`;
   const quota=await request(page,path);await request(page,path,'PUT',{limit:{bytes:'2097152',nodes:'200'}},quota.etag);
   let writes=0;page.on('request',r=>{if(['PATCH','PUT'].includes(r.method()))writes++;});
-  await admin(page).getByLabel('字节上限',{exact:true}).fill('3145728');await admin(page).getByRole('button',{name:'确认',exact:true}).click();
+  await personal.getByLabel('字节上限',{exact:true}).fill('3145728');await admin(page).getByRole('button',{name:'确认',exact:true}).click();
   await expect(notice(page, '资料已发生变化')).toContainText('资料已发生变化');expect(writes).toBe(1);
-  await ensureLimits(page,false);await admin(page).getByLabel('字节上限',{exact:true}).fill('3145728');await admin(page).getByRole('button',{name:'确认',exact:true}).click();
-  await expect(notice(page, '配额上限已更新')).toContainText('配额上限已更新');expect(writes).toBe(2);
+  await ensureLimits(page,false);await personal.getByLabel('字节上限',{exact:true}).fill('3145728');await admin(page).getByRole('button',{name:'确认',exact:true}).click();
+  await expect(notice(page, '用户资源已更新')).toContainText('用户资源已更新');expect(writes).toBe(2);
   await page.addInitScript(() => {
     const original = window.fetch;
     window.fetch = async (...args) => {
@@ -269,7 +306,7 @@ async function ensureLimits(page,storage){
  const dialog=page.getByRole('dialog').filter({has:page.getByRole('button',{name:'确认',exact:true})});
  if(await dialog.isVisible())return;
  if(storage)await admin(page).getByRole('button',{name:'修改内容预算',exact:true}).click();
- else if(new URL(page.url()).hash === '#/admin/users')await rowAction(page,memberRow(page),'私有空间配额');
+ else if(new URL(page.url()).hash === '#/admin/users')await rowAction(page,memberRow(page),'资源管理');
  else await admin(page).getByRole('button',{name:'修改配额',exact:true}).click();
 }
 
@@ -365,4 +402,23 @@ test('selected invitations are revoked by one batch request', async ({page, site
   await page.getByRole('button',{name:'确认撤销邀请'}).click();
   expect((await (await result).json()).items.map(i=>i.outcome)).toEqual(['SUCCEEDED','SUCCEEDED']);
   await expect(page.locator('.admin .el-table__body-wrapper tr').filter({hasText:'已撤销'})).toHaveCount(2);
+});
+
+test('login gives the same credential error for wrong password, missing user and disabled member', async ({page,site}) => {
+  await login(page,site.origin);
+  const user=await member(page,site);
+  const path='/api/v1/admin/users/'+user.id;
+  const detail=await request(page,path);
+  await request(page,path,'PATCH',{enabled:false},detail.etag);
+  const visitor=await (await site.context()).newPage();
+  for(const name of ['administrator','missing_user','member_one']){
+    await visitor.goto(site.origin+'/#/login');
+    await visitor.getByLabel('登录名',{exact:true}).fill(name);
+    await visitor.getByLabel('密码',{exact:true}).fill(name==='member_one'?'member-admin-test-password':'incorrect-password');
+    const result=visitor.waitForResponse(r=>r.url().endsWith('/api/v1/auth/sessions')&&r.request().method()==='POST');
+    await visitor.getByRole('button',{name:'登录',exact:true}).click();
+    expect((await result).status()).toBe(401);
+    await expect(notice(visitor,'用户名或密码错误。')).toHaveText('用户名或密码错误。');
+    await visitor.reload();
+  }
 });

@@ -37,7 +37,7 @@ function confirm() {
   <Dialog :model-value="true" :title="title" confirm-label="确认注销" :confirm-disabled="!password || submitted"
           @update:model-value="close" @confirm="confirm">
     <slot/>
-    <p>注销后上传到私人空间内的所有文件将被清理，上传到公共空间内的文件可能被清理或保留。</p>
+    <p>注销后上传到个人空间内的所有文件将被清理，上传到公共空间内的文件可能被清理或保留。</p>
     <AccountField v-model="password" :label="passwordLabel" name="deletion-password" secret
                   autocomplete="current-password"/>
   </Dialog>

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ResourcesDialog from '../../components/ResourcesDialog.vue';
 import DataTable from '../../../components/DataTable.vue';
 import {ElButton} from 'element-plus';
 import DeletionTasksDialog from '../../components/DeletionTasksDialog.vue';
@@ -13,28 +14,13 @@ import {cursorPagination, dateText, type TableOptions} from '../../../components
 import type {User} from '../../../auth/protocol.ts';
 
 const {context} = defineProps<{ context: AdminPageContext }>();
-const {s, confirm, isAlive, editQuota} = context;
+const {s, confirm, isAlive} = context;
 
-let readEpoch = 0;
-async function openQuota(user: User, contribution = false) {
-    const epoch = ++readEpoch;
-    try {
-        const detail = await s.value.api.user(user.id, context.signal);
-        const space = contribution ? await s.value.api.publicSpace(context.signal) : detail.private_space_id;
-        const value = await s.value.api.quota({space, user: contribution ? user.id : null}, context.signal);
-        if (isAlive() && epoch === readEpoch)
-            editQuota(`${user.login} · ${contribution ? '公共贡献配额' : '私有空间配额'}`, value);
-    } catch (e) {
-        if (isAlive() && epoch === readEpoch)
-            notify(describeFailure(e), 'error');
-    }
-}
-
+const resourceUser = shallowRef<User>();
 const deletion = shallowRef<{profiles: AdminUser[]; skipped: string[]; bulk: boolean} | null>(null);
 const viewingTasks = ref(false);
 let preparing: AbortController | null = null;
 onBeforeUnmount(() => {
-    readEpoch++;
     preparing?.abort();
 });
 
@@ -113,13 +99,7 @@ const users = computed<TableOptions<User>>(() => ({
         value: u => dateText(u.created_at)
     }, {key: 'updated_at', label: '更新时间', value: u => dateText(u.updated_at)}],
     actions: u => [{
-        label: '私有空间配额', run: () => {
-            void openQuota(u);
-        }
-    }, {
-        label: '公共贡献配额', run: () => {
-            void openQuota(u, true);
-        }
+        label: '资源管理', run: () => { resourceUser.value = u; }
     }, {
         label: u.enabled ? '禁用用户' : '启用用户',
         run: () => enabled(u),
@@ -139,6 +119,7 @@ const users = computed<TableOptions<User>>(() => ({
 <template>
   <ElButton link type="primary" @click="viewingTasks=true">查看正在注销的用户</ElButton>
   <DataTable :options="users"/>
+  <ResourcesDialog v-if="resourceUser" :api="s.api" :user="resourceUser" @close="resourceUser=undefined"/>
   <DeletionTasksDialog v-if="viewingTasks" :api="s.api" @close="viewingTasks=false"/>
   <DeletionDialog v-if="deletion" title="注销用户" password-label="管理员当前密码"
                   @close="deletion=null" @submit="submitDeletion">

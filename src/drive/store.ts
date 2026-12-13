@@ -75,6 +75,31 @@ export class DriveStore {
         }
     }
 
+    get viewVersion(): number {
+        return this.#epoch;
+    }
+
+    // Background reads leave the visible table and the user's navigation intact.
+    async refreshPublished(viewSignal: AbortSignal, reset: boolean): Promise<void> {
+        const {route, directory, sort} = this;
+        if (!this.#alive || this.loading || this.writing || this.error) return;
+        const signal = AbortSignal.any([viewSignal, this.#controller.signal]);
+        signal.throwIfAborted();
+        const cursor = reset ? undefined : this.cursor;
+        const result = route.kind === 'search'
+            ? await this.api.search(route.space, route.query, cursor, signal, sort)
+            : route.kind === 'directory' && directory
+                ? await this.api.children(directory, cursor, signal, sort) : invalid();
+        if (signal.aborted || this.writing) return;
+        if (reset) {
+            this.cursor = undefined;
+            this.previous = [];
+        }
+        this.nodes = result.items;
+        this.next = result.next_cursor;
+        this.onChange();
+    }
+
     async nextPage(): Promise<void> {
         if (!this.next || this.loading || this.writing) return;
         this.previous = [...this.previous.slice(-3), this.cursor];
@@ -157,7 +182,15 @@ export class DriveStore {
         }
     }
 
-    async mutate(action: () => Promise<unknown>, reconcile: (() => Promise<unknown>)[], success: string | (() => string), after: DriveRoute): Promise<void> {
+    copy(source: Node, target: Node, name: string) {
+        // The destination read in mutate also reconciles an unknown POST outcome.
+        return this.mutate(() => this.api.copy(source, target, name), [],
+            source.kind === 'directory' ? '目录已复制。' : '文件已复制。',
+            {kind: 'directory', space: target.space_id, node: target.id},
+            '复制结果未知，请核对目标目录。同名条目不能证明复制成功，请勿重复提交。');
+    }
+
+    async mutate(action: () => Promise<unknown>, reconcile: (() => Promise<unknown>)[], success: string | (() => string), after: DriveRoute, unknownNotice?: string): Promise<void> {
         if (this.loading || this.writing || !this.#alive) throw new ApiError('busy');
         this.writing = true;
         this.notice = '';
@@ -171,7 +204,7 @@ export class DriveStore {
             notice = describeFailure(error);
             if (!(error instanceof ApiError) || error.kind !== 'unknown') destination = this.route;
             if (error instanceof ApiError && (error.kind === 'unknown' || error.status === 412)) {
-                notice = error.status === 412 ? CONFLICT : RECONCILE;
+                notice = error.status === 412 ? CONFLICT : unknownNotice ?? RECONCILE;
                 if (error.status === 412) destination = this.route;
                 let failed = false;
                 for (const query of reconcile.slice(0, 3)) {

@@ -129,7 +129,7 @@ export class DriveApi {
     }
 
     copy(source: Node, parent: Node, name: string) {
-        if (source.kind !== 'file' || parent.kind !== 'directory') throw new Error('Invalid copy');
+        if (source.parent_id === null || parent.kind !== 'directory') invalid();
         return this.client.request(`/api/v1/nodes/${source.id}/copy`, {
             method: 'POST',
             status: 201,
@@ -138,7 +138,7 @@ export class DriveApi {
             decode: (v, h) => {
                 const n = nodeResponse(v, h);
                 locationHeader(n.id, h);
-                if (n.kind !== 'file' || n.id === source.id || n.space_id !== parent.space_id || n.parent_id !== parent.id || n.name !== name || n.size !== source.size || n.sha256 !== source.sha256 || n.created_by !== this.user.id) invalid();
+                if (n.kind !== source.kind || n.id === source.id || n.space_id !== parent.space_id || n.parent_id !== parent.id || n.name !== name || n.size !== source.size || n.sha256 !== source.sha256 || n.created_by !== this.user.id) invalid();
                 return n;
             }
         });

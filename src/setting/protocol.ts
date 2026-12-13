@@ -56,7 +56,7 @@ export function inputQuantity(value: string): string {
     }
 }
 
-function integer(value: unknown, min: number, max: number): number {
+export function integer(value: unknown, min: number, max: number): number {
     if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) return invalid();
     return value;
 }

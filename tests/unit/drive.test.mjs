@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { ApiClient } from '../../src/api/client.ts';
 import { DriveApi } from '../../src/drive/api.ts';
 import { DriveStore } from '../../src/drive/store.ts';
+import { publicationRefresh } from '../../src/drive/publication.ts';
 import { node, spaces, trash, createdDirectory, boundedPage, canEdit, validateName, validateSearch } from '../../src/drive/protocol.ts';
 import { ID, INSTANCE, profile, json, fault } from './support.mjs';
 const uuid = n => `30000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
@@ -59,10 +60,11 @@ test('search encodes literal percent/underscore/backslash; directory results rem
   assert.match(calls[0], /q=%25_%5C%2F&limit=100$/);
   await assert.rejects(api.children({ ...root, id: uuid(99) }), e => e.kind === 'protocol');
 });
-test('copy only admits files and preserves full source tag; response loss does not retry', async () => {
+test('copy excludes roots and non-directory targets and preserves full source tag without retries', async () => {
   let calls = 0;
   const api = new DriveApi(new ApiClient('https://localhost', async (_path, init) => { calls++; assert.equal(init.headers.get('if-match'), file.etag); throw Error('fault'); }), user);
-  assert.throws(() => api.copy(child, root, 'copy'));
+  assert.throws(() => api.copy(root, child, 'copy'));
+  assert.throws(() => api.copy(child, file, 'copy'));
   await assert.rejects(api.copy(file, root, 'copy'), e => e.kind === 'unknown'); assert.equal(calls, 1);
 });
 function fixture(write) {
@@ -189,5 +191,183 @@ test('batch purge and restore keep lost replies unknown even when both resources
         assert.deepEqual(writes, [[entry]]);
         assert.deepEqual(checks, [entry.id, entry.root_node_id]);
         assert.match(store.notice, /操作结果未知。回收站条目当前不可见，原根节点当前不可见/);
+    }
+});
+
+function publicationFixture(t, overrides = {}) {
+    t.mock.timers.enable({apis: ['Date', 'setTimeout'], now: 10000});
+    let elapsed = 0;
+    t.mock.method(performance, 'now', () => elapsed);
+    const origin = 'https://localhost';
+    const calls = [], errors = [];
+    const store = new DriveStore({
+        client: {origin}, user,
+        children: async (_, cursor) => {
+            calls.push(cursor);
+            return {items: [file], next_cursor: null};
+        },
+        ...overrides
+    });
+    store.route = {...directoryRoute, node: child.id};
+    store.directory = child;
+    store.ancestors = [root];
+    const refresh = publicationRefresh(store, () => errors.push('failed'));
+    const publish = (changes = {}) => refresh.published({
+        origin, instance_id: INSTANCE, user_id: ID, upload_id: crypto.randomUUID(),
+        space_id: root.space_id, parent_id: child.id, ...changes
+    });
+    async function tick(ms = 1) {
+        elapsed += ms;
+        t.mock.timers.tick(ms);
+        await new Promise(resolve => setImmediate(resolve));
+    }
+    t.after(refresh.dispose);
+    return {store, refresh, publish, calls, errors, tick};
+}
+
+test('publication filters identity, space, ancestor, sibling and cyclic paths, and reuses visible directories', async t => {
+    const reads = [];
+    const visible = {...child, id: uuid(7), parent_id: child.id};
+    const {store, publish, calls, tick, errors} = publicationFixture(t, {
+        node: async id => {
+            reads.push(id);
+            return {...child, id, parent_id: id === uuid(8) ? visible.id : id === uuid(9) ? id : root.id};
+        }
+    });
+    store.nodes = [visible];
+    for (const changes of [{user_id: INSTANCE}, {instance_id: ID}, {origin: 'https://other'},
+        {space_id: publicSpace.id}, {parent_id: root.id}, {parent_id: uuid(9)}, {parent_id: uuid(10)}]) publish(changes);
+    await tick();
+    assert.deepEqual(calls, []);
+    assert.deepEqual(reads, [uuid(9), uuid(10)]);
+    publish({parent_id: uuid(8)});
+    await tick();
+    assert.equal(calls.length, 1);
+    assert.deepEqual(reads, [uuid(9), uuid(10), uuid(8)]);
+    assert.deepEqual(errors, []);
+});
+
+test('publication merges bursts, waits for foreground work and never drops the trailing read', async t => {
+    const first = Promise.withResolvers(), starts = [];
+    const {store, refresh, publish, tick} = publicationFixture(t, {
+        children: async () => {
+            starts.push(Date.now());
+            if (starts.length === 1) await first.promise;
+            return {items: [], next_cursor: null};
+        }
+    });
+    store.loading = true;
+    publish(); publish();
+    await tick();
+    assert.equal(starts.length, 0);
+    store.loading = false;
+    refresh.schedule();
+    await tick();
+    publish(); publish();
+    await tick(500);
+    first.resolve();
+    await tick(1);
+    await tick(498);
+    assert.equal(starts.length, 1);
+    await tick(1);
+    assert.equal(starts[1] - starts[0], 1000);
+    publish();
+    refresh.dispose();
+    await tick(2000);
+    assert.equal(starts.length, 2);
+});
+
+test('publication repeats the same search and sort, preserving cursor history until a cursor rejection', async t => {
+    const {ApiError} = await import('../../src/api/errors.ts');
+    const requests = [];
+    const {store, publish, tick, errors} = publicationFixture(t, {
+        search: async (space, query, cursor, _signal, sort) => {
+            requests.push({space, query, cursor, sort});
+            if (requests.length === 2) throw new ApiError('rejected', 400, 'INVALID_ARGUMENT');
+            return {items: [file], next_cursor: 'next'};
+        }
+    });
+    store.route = {kind: 'search', space: root.space_id, query: 'needle'};
+    store.sort = {by: 'updated_at', order: 'desc'};
+    store.previous = [undefined, 'previous'];
+    store.cursor = 'opaque';
+    publish({parent_id: uuid(10)});
+    await tick();
+    assert.deepEqual(store.previous, [undefined, 'previous']);
+    publish();
+    await tick(1000);
+    assert.equal(store.cursor, 'opaque');
+    await tick(1000);
+    assert.deepEqual(requests, ['opaque', 'opaque', undefined].map(cursor =>
+        ({space: root.space_id, query: 'needle', cursor, sort: store.sort})));
+    assert.deepEqual(store.previous, []);
+    assert.equal(store.cursor, undefined);
+    assert.deepEqual(errors, []);
+});
+
+test('disposal rejects a late background response even if transport ignores abort', async t => {
+    const response = Promise.withResolvers();
+    const {store, refresh, publish, tick} = publicationFixture(t, {children: () => response.promise});
+    publish();
+    await tick();
+    refresh.dispose();
+    response.resolve({items: [file], next_cursor: 'late'});
+    await tick();
+    assert.deepEqual(store.nodes, []);
+    assert.equal(store.next, null);
+});
+
+test('wall-clock rollback cannot postpone a new publication after the throttle interval', async t => {
+    const {publish, calls, tick} = publicationFixture(t);
+    publish();
+    await tick();
+    await tick(1200);
+    t.mock.method(Date, 'now', () => 0);
+    publish();
+    await tick();
+    assert.equal(calls.length, 2);
+});
+
+test('directory copy posts once with source tag and validates the new root and its headers', async () => {
+    const parent = {...root, id: publicSpace.root_node_id, space_id: publicSpace.id};
+    const result = {...child, id: uuid(30), name: 'copy', parent_id: parent.id, space_id: parent.space_id,
+        etag: `"node-${uuid(30)}-1"`};
+    const calls = [];
+    let response = result;
+    const api = new DriveApi(new ApiClient('https://localhost', async (path, init) => {
+        calls.push([path, init.method, init.headers.get('if-match'), JSON.parse(init.body)]);
+        return json(response, 201, {etag: result.etag, location: '/api/v1/nodes/' + result.id});
+    }), user);
+    assert.deepEqual(await api.copy(child, parent, 'copy'), result);
+    assert.deepEqual(calls, [[`/api/v1/nodes/${child.id}/copy`, 'POST', child.etag,
+        {space_id: publicSpace.id, parent_id: parent.id, name: 'copy'}]]);
+    for (const change of [{kind:'file', size:file.size, sha256:file.sha256}, {name:'other'}, {parent_id:root.id},
+        {space_id:privateSpace.id}, {created_by:INSTANCE}, {etag:`"node-${result.id}-2"`}]) {
+        response = {...result, ...change};
+        await assert.rejects(api.copy(child, parent, 'copy'), e => e.kind === 'unknown');
+    }
+});
+
+test('lost directory copy receipt reads destination, never treats an existing name as confirmation', async () => {
+    const {store, calls} = fixture(() => { throw Error('lost'); });
+    await store.go({...directoryRoute, node: child.id});
+    calls.length = 0;
+    await store.copy(child, root, child.name);
+    assert.equal(store.directory.id, root.id);
+    assert.equal(store.nodes[0].name, child.name);
+    assert.match(store.notice, /复制结果未知/);
+    assert.equal(calls.filter(([, method]) => method === 'POST').length, 1);
+    assert.equal(calls.filter(([path]) => path.includes('/' + root.id + '/children')).length, 1);
+});
+
+test('directory copy refusals keep the source view and explain the server limit', async () => {
+    for (const [code, reason] of [['NAME_CONFLICT', /同名/], ['DIRECTORY_CYCLE', /自身/],
+        ['DEPTH_LIMIT_EXCEEDED', /层级/], ['TREE_LIMIT_EXCEEDED', /目录树/],
+        ['NODE_LIMIT_REACHED', /节点/], ['QUOTA_EXCEEDED', /配额/]]) {
+        const {store} = fixture(() => fault(code === 'QUOTA_EXCEEDED' ? 403 : 409, code));
+        await store.go(directoryRoute);
+        await store.copy(child, child, 'copy');
+        assert.equal(store.directory.id, root.id);
+        assert.match(store.notice, reason);
     }
 });

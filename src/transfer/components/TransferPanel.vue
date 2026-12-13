@@ -13,6 +13,8 @@ const props = defineProps<{
     store: TransferStore | null;
     gated: boolean;
 }>();
+// A row moving under the pointer must not leave a tooltip blocking the next row.
+const actionTip = {enterable: false, popperStyle: {pointerEvents: 'none'}} as const;
 const hidden = ref(false), collapsed = ref(false), operation = shallowRef<Operation | null>(null);
 const notices = createUploadNotices(notify);
 let unsubscribe = () => {
@@ -39,6 +41,9 @@ watch(() => props.store, next => {
     outcome = value?.onOutcome((name, kind) => notices.add(name, kind)) ?? (() => {
     });
 }, {immediate: true});
+watch(() => current.value?.capacityNotice, message => {
+    if (message) notify(message, 'warning');
+});
 watch(() => current.value?.busy ? '' : current.value?.notice, message => {
     if (message) notify(message);
 }, {flush: 'sync'});
@@ -47,6 +52,18 @@ onBeforeUnmount(() => {
     outcome();
     notices.clear();
 });
+const panelItems = computed(() => {
+    const store = current.value;
+    if (!store) return [];
+    const remaining = new Set(store.progress);
+    const ready: Progress[] = [], paused: Progress[] = [];
+    for (const job of store.panelQueue) {
+        if (!job.record || job.progress.terminal || !remaining.delete(job.progress)) continue;
+        (job.paused ? paused : ready).push(job.progress);
+    }
+    return [...ready, ...paused, ...remaining];
+});
+
 const disabled = computed(() => props.gated || !navigator.locks);
 const job = (p: Progress) => current.value?.queue.find(j => j.progress === p);
 
@@ -66,14 +83,18 @@ function remove(item: Progress) {
         notify('当前身份或浏览器状态不允许操作。', 'warning');
         return;
     }
+    if (!item.upload_id) {
+        void perform(() => current.value!.cancelItem(item));
+        return;
+    }
     if (item.terminal) {
         current.value!.dismiss(item);
         return;
     }
     operation.value = {
-        title: `取消上传：${item.name}`,
-        message: '确认取消后隐藏记录，取消被拒绝则保留记录。',
-        label: '确认取消上传',
+        title: '取消上传',
+        message: `是否取消上传 ${item.name}？`,
+        label: '确认',
         action: async () => {
             operation.value = null;
             await perform(() => current.value!.cancelItem(item));
@@ -100,8 +121,8 @@ function remove(item: Progress) {
       </header>
       <div v-if="!collapsed" id="upload-panel-details" class="upload-panel-details">
         <ul>
-          <li v-for="(item,index) in current.progress" :key="item.client_upload_id??index">
-            <strong :title="`${item.name} · ${item.state}`">{{ item.name }}</strong>
+          <li v-for="(item,index) in panelItems" :key="item.client_upload_id??index">
+            <strong :title="`${item.name} · ${item.state}`">{{ item.upload_id ? item.name : '待登记 · ' + item.name }}</strong>
             <ElProgress :percentage="quotaPercent(item.confirmed,item.size)" :show-text="false"
                         :aria-label="`${item.name} 确认字节进度`"/>
             <span class="upload-bytes"
@@ -109,20 +130,24 @@ function remove(item: Progress) {
                 formatBytes(item.size)
               }}</span>
             <div class="upload-item-actions">
-              <ElTooltip v-if="!item.terminal&&['正在准备','正在上传','等待上传'].includes(item.state)"
+              <ElTooltip v-bind="actionTip" v-if="!item.upload_id&&current.registrationPaused&&job(item)" content="继续登记">
+                <ElButton text :icon="VideoPlay" :disabled="disabled" :aria-label="`继续登记：${item.name}`"
+                          @click="perform(()=>current!.continueJob(job(item)!))"/>
+              </ElTooltip>
+              <ElTooltip v-bind="actionTip" v-if="current.canPrioritize(item)" content="优先上传">
+                <ElButton text :icon="Top" :disabled="disabled" :aria-label="`优先上传：${item.name}`"
+                          @click="perform(()=>current!.prioritize(job(item)!))"/>
+              </ElTooltip>
+              <ElTooltip v-bind="actionTip" v-if="!item.terminal&&['正在准备','正在上传','等待上传'].includes(item.state)"
                          content="暂停上传">
                 <ElButton text :icon="VideoPause" :disabled="disabled" :aria-label="`暂停：${item.name}`"
                           @click="job(item)?current.pauseJob(job(item)!):current.pause()"/>
               </ElTooltip>
-              <ElTooltip v-if="!item.terminal&&item.state==='已暂停'" content="继续上传">
+              <ElTooltip v-bind="actionTip" v-if="!item.terminal&&item.state==='已暂停'" content="继续上传">
                 <ElButton text :icon="VideoPlay" :disabled="disabled" :aria-label="`继续：${item.name}`"
                           @click="perform(()=>current!.continueFromPanel(item))"/>
               </ElTooltip>
-              <ElTooltip v-if="!item.terminal&&item.state==='等待上传'&&job(item)" content="优先上传">
-                <ElButton text :icon="Top" :disabled="disabled" :aria-label="`优先上传：${item.name}`"
-                          @click="perform(()=>current!.prioritize(job(item)!))"/>
-              </ElTooltip>
-              <ElTooltip :content="item.terminal?'移出面板':'取消上传'">
+              <ElTooltip v-bind="actionTip" :content="!item.upload_id?'移除待登记文件':item.terminal?'移出面板':'取消上传'">
                 <span>
                   <ElButton text :icon="Close" :aria-label="`移除：${item.name}`" @click="remove(item)"/>
                 </span>
@@ -183,7 +208,7 @@ function remove(item: Progress) {
   border-top: 1px solid var(--anof-light-palette-45-color);
   padding: 10px 0;
   display: grid;
-  grid-template-columns: minmax(80px, 1fr) 110px 140px auto;
+  grid-template-columns: minmax(80px, 1fr) 110px 140px 104px;
   align-items: center;
   gap: 10px;
 }
@@ -240,10 +265,11 @@ function remove(item: Progress) {
 .upload-item-actions {
   display: flex;
   justify-content: flex-end;
-  min-width: 56px;
+  gap: 4px;
 }
 
 .upload-item-actions .el-button {
+  width: 32px;
   padding: 5px;
 }
 

@@ -18,9 +18,9 @@ async function rowAction(page,name,actionName) {
  await action(page,row(page,name),actionName);
 }
 
-async function open(page, kind = '我的') {
+async function open(page, kind = '个人') {
   await page.getByRole('menuitem', { name: '文件管理', exact: true }).click();
-  await page.locator('.sidebar').getByRole('menuitem',{name:kind==='我的'?'个人空间':'公共空间',exact:true}).click();
+  await page.locator('.sidebar').getByRole('menuitem',{name:kind==='个人'?'个人空间':'公共空间',exact:true}).click();
   await expect(drive(page).getByRole('navigation',{name:'目录路径'})).toBeVisible();
 }
 async function submit(page, name, expected) {
@@ -28,7 +28,7 @@ async function submit(page, name, expected) {
   await drive(page).getByRole('button', { name: '确认', exact: true }).click();
   await expect(notice(page, expected)).toContainText(expected);
 }
-async function chooseRoot(page, kind = '我的') {
+async function chooseRoot(page, kind = '个人') {
   await drive(page).getByRole('button', { name: `目标：${kind}空间`, exact: true }).click();
   await expect(drive(page).getByRole('navigation',{name:'当前目标路径'})).toBeVisible();
 }
@@ -66,7 +66,7 @@ test('daily directories, file copy, literal search, trash restore and explicit p
   await submit(page, 'inner', '目录已创建');
   await rowAction(page, 'inner', '移动');
   await chooseRoot(page);
-  await drive(page).getByRole('button', { name: '提交到所选目录' }).click();
+  await drive(page).getByRole('button', { name: '移动到所选目录' }).click();
   await expect(notice(page, '节点已移动')).toContainText('节点已移动');
   await rowAction(page, 'inner', '重命名');
   await submit(page, '<img src=x onerror=alert(1)>', '名称已更新');
@@ -74,7 +74,7 @@ test('daily directories, file copy, literal search, trash restore and explicit p
   await rowAction(page, 'small-file.txt', '复制文件');
   await drive(page).getByLabel('名称', { exact: true }).fill('copied.txt');
   await chooseRoot(page, '公共');
-  await drive(page).getByRole('button', { name: '提交到所选目录' }).click();
+  await drive(page).getByRole('button', { name: '复制到所选目录' }).click();
   await expect(notice(page, '文件已复制')).toContainText('文件已复制');
   await expect(row(page, 'copied.txt')).toBeVisible();
   await expect(row(page, 'copied.txt').getByRole('button', { name: '下载',exact:true })).toBeVisible();
@@ -104,7 +104,7 @@ test('daily directories, file copy, literal search, trash restore and explicit p
   await drive(page).getByRole('button', { name: '确认永久删除' }).click();
   await expect(notice(page, '永久删除已确认')).toContainText('永久删除已确认');
   expect(deletions).toBe(1);
-  await expect(drive(page).getByText('回收站为空。', { exact: true })).toBeVisible();
+  await expect(drive(page).getByText('个人回收站为空。', { exact: true })).toBeVisible();
 });
 
 test('real bounded paging, stale ETag decision and simulated lost mutation response', async ({ page, site }) => {
@@ -180,4 +180,104 @@ test('two members and administrator: private isolation and public mixed-tree den
   await alice.getByRole('menuitem',{name:'个人中心',exact:true}).click();await alice.getByRole('menuitem',{name:'容量使用',exact:true}).click();
   await expect(alice.getByRole('article',{name:'我的公共贡献'})).toBeVisible();
   await request(bob, `/api/v1/nodes/${shared.id}`);
+});
+
+async function publishHere(page, name) {
+  await page.getByRole('button',{name:'上传到当前目录'}).click();
+  const dialog=page.getByRole('dialog',{name:'上传文件'});
+  await dialog.getByLabel('选择上传文件').setInputFiles({name,mimeType:'text/plain',buffer:Buffer.from('small')});
+  await dialog.getByRole('button',{name:'确认',exact:true}).click();
+  await expect(row(page,name)).toBeVisible();
+}
+
+test('publication refreshes the current directory and a same-account search in another tab',async({page,context,site})=>{
+  await login(page,site.origin);
+  await open(page);
+  const other=await context.newPage();
+  await other.goto(site.origin+'/#/private/files');
+  await expect(drive(other).getByRole('navigation',{name:'目录路径'})).toBeVisible();
+  await other.locator('.global-search .el-select__wrapper').click();
+  await other.getByRole('option',{name:'个人空间',exact:true}).click();
+  const input=other.getByLabel('按名称搜索所选空间',{exact:true});
+  await input.fill('published');
+  await input.press('Enter');
+  await expect(drive(other)).toContainText('搜索结果：published');
+  const checks=[];
+  other.on('request',req=>{
+    if(req.method()==='GET'&&new URL(req.url()).pathname.startsWith('/api/v1/uploads/'))checks.push(req.url());
+  });
+  await publishHere(page,'published.txt');
+  await expect(row(other,'published.txt')).toBeVisible();
+  expect(checks).toHaveLength(1);
+  await other.close();
+  await open(page,'公共');
+  await publishHere(page,'shared.txt');
+});
+
+test('publication below a visible child refreshes the ancestor but not a sibling directory',async({page,context,site})=>{
+  await login(page,site.origin);
+  const space=(await request(page,'/api/v1/spaces')).body.items.find(s=>s.kind==='private');
+  const parent=await mkdir(page,space,'parent');
+  const middle=await mkdir(page,parent,'middle');
+  await mkdir(page,middle,'leaf');
+  const sibling=await mkdir(page,space,'sibling');
+  await open(page);
+  const observer=await context.newPage();
+  await observer.goto(site.origin+'/#/private/files');
+  await rowAction(observer,'parent','打开目录');
+  await expect(row(observer,'middle')).toBeVisible();
+  const reads=[];
+  observer.on('request',req=>reads.push(new URL(req.url()).pathname));
+  for (const dir of ['parent','middle','leaf']) await rowAction(page,dir,'打开目录');
+  await publishHere(page,'deep.txt');
+  const list=id=>'/api/v1/nodes/'+id+'/children';
+  await expect.poll(()=>reads.filter(p=>p===list(parent.id)).length).toBe(1);
+  await observer.locator('.sidebar').getByRole('menuitem',{name:'个人空间',exact:true}).click();
+  await rowAction(observer,'sibling','打开目录');
+  await expect(drive(observer).getByRole('navigation',{name:'目录路径'})).toContainText('sibling');
+  reads.length=0;
+  // Controlled wall-clock rollback between two publications in the same view.
+  await page.evaluate(()=>{
+    const now=Date.now.bind(Date);
+    Date.now=()=>now()-60_000;
+  });
+  await publishHere(page,'another.txt');
+  await expect.poll(()=>reads.includes('/api/v1/nodes/'+parent.id)).toBe(true);
+  expect(reads).not.toContain(list(sibling.id));
+});
+
+test('directory copy creates one cross-space tree and exposes empty directories on demand', async ({page,site}) => {
+  await login(page,site.origin);
+  const space=(await request(page,'/api/v1/spaces')).body.items.find(s=>s.kind==='private');
+  const source=await mkdir(page,space,'tree');
+  await mkdir(page,source,'empty');
+  await open(page);
+  await expect(page.getByRole('button',{name:'复制当前目录'})).toHaveCount(0);
+  const copies=[];
+  page.on('request',req=>{
+    if(req.method()==='POST'&&req.url().endsWith('/copy')) copies.push(req.url());
+  });
+  await rowAction(page,'tree','复制目录');
+  await drive(page).getByLabel('名称',{exact:true}).fill('renamed');
+  await chooseRoot(page,'公共');
+  await drive(page).getByRole('button',{name:'复制到所选目录'}).click();
+  await expect(page).toHaveURL(site.origin+'/#/public/files');
+  await expect(notice(page,'目录已复制')).toBeVisible();
+  expect(copies).toEqual([site.origin+'/api/v1/nodes/'+source.id+'/copy']);
+  await rowAction(page,'renamed','打开目录');
+  await rowAction(page,'empty','打开目录');
+  await expect(drive(page).getByRole('navigation',{name:'目录路径'})).toContainText('empty');
+  await drive(page).getByRole('button',{name:'复制当前目录'}).click();
+  await chooseRoot(page);
+  await drive(page).getByRole('button',{name:'复制到所选目录'}).click();
+  await expect(page).toHaveURL(site.origin+'/#/private/files');
+  await expect(row(page,'empty')).toBeVisible();
+  expect(copies).toHaveLength(2);
+  await rowAction(page,'tree','复制目录');
+  await chooseRoot(page);
+  await drive(page).locator('.destination-list').getByRole('button',{name:'tree',exact:true}).click();
+  await drive(page).locator('.destination-list').getByRole('button',{name:'empty',exact:true}).click();
+  await drive(page).getByRole('button',{name:'复制到所选目录'}).click();
+  await expect(notice(page,'不能将目录移动或复制到自身')).toBeVisible();
+  expect(copies).toHaveLength(3);
 });

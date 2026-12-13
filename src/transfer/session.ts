@@ -45,7 +45,7 @@ export class TransferSession {
     }
 
     pause(): void {
-        if (this.#store?.busy) this.#store.pause();
+        if (this.#store?.pending) this.#store.pause();
     }
 
     clear(): void {

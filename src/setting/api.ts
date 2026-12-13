@@ -1,3 +1,4 @@
+import {concurrency, rates, type Direction, type Rates} from './policies.ts';
 import {ApiClient} from '../api/client.ts';
 import {etag, id, invalid, keys} from '../api/decode.ts';
 import {ApiError} from '../api/errors.ts';
@@ -27,6 +28,33 @@ export class AdminApi {
         if (identity.role !== 'administrator' || !identity.enabled) throw new ApiError('local');
         this.client = client;
         this.identity = identity;
+    }
+
+    concurrency(user: string, direction: Direction, signal: AbortSignal, change?: {etag: string; override: number | null}) {
+        const instance = this.identity.instance_id;
+        return this.client.request(`/api/v1/admin/users/${id(user)}/${direction}-concurrency`, {
+            status: 200, signal,
+            ...(change ? {method: 'PUT' as const, etag: change.etag, body: {override: change.override}} : {}),
+            decode: (v, h) => {
+                const policy = concurrency(v, h, instance, user, direction);
+                if (change && policy.override !== change.override) invalid();
+                return policy;
+            }
+        });
+    }
+
+    rates(user: string | null, signal: AbortSignal, change?: {etag: string; override: Rates}) {
+        const path = user === null ? '/api/v1/admin/transfer-rate-defaults' : `/api/v1/admin/users/${id(user)}/transfer-rates`;
+        return this.client.request(path, {
+            status: 200, signal,
+            ...(change ? {method: 'PUT' as const, etag: change.etag, body: change.override} : {}),
+            decode: (v, h) => {
+                const policy = rates(v, h, this.identity.instance_id, user ?? undefined);
+                if (change && (policy.override.upload_kib_s !== change.override.upload_kib_s ||
+                    policy.override.download_kib_s !== change.override.download_kib_s)) invalid();
+                return policy;
+            }
+        });
     }
 
     users(cursor?: string, signal?: AbortSignal, sort?: Sort) {
@@ -108,7 +136,7 @@ export class AdminApi {
         });
     }
 
-    setQuota(before: ManagedQuota, bytes: string, nodes: string) {
+    setQuota(before: Pick<ManagedQuota, 'space_id' | 'user_id' | 'etag'>, bytes: string, nodes: string) {
         const target = {space: before.space_id, user: before.user_id};
         const limit = {bytes: inputQuantity(bytes), nodes: inputQuantity(nodes)};
         return this.client.request(this.#quotaPath(target), {

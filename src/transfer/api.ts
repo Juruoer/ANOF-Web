@@ -1,4 +1,5 @@
-import type {ApiClient} from '../api/client.ts';
+import {myCapacity, myConcurrency, rates} from '../setting/policies.ts';
+import type {ApiClient, RequestOptions} from '../api/client.ts';
 import {id, invalid, keys, object, timestamp} from '../api/decode.ts';
 import {boundedPage} from '../drive/protocol.ts';
 import {DEFAULT_PAGE_SIZE, pageQuery, sortQuery, type Sort} from '../api/pagination.ts';
@@ -21,6 +22,42 @@ export class TransferApi {
         this.binding = binding;
     }
 
+    capacity(signal: AbortSignal) {
+        return myCapacity(this.client, signal);
+    }
+
+    async policy(signal: AbortSignal) {
+        const {instance_id, user_id} = this.binding;
+        const concurrency = await myConcurrency(this.client, instance_id, user_id, 'upload', signal);
+        const speed = await this.client.request('/api/v1/users/me/transfer-rates', {
+            status: 200, signal, decode: (v, h) => rates(v, h, instance_id, user_id)
+        });
+        return {limit: concurrency.effective, rate: speed.effective.upload_kib_s};
+    }
+
+    // Serialize short control writes. PATCH bodies have independent admission.
+    #writes = Promise.resolve();
+    #write<T>(path: string, options: RequestOptions<T>): Promise<T> {
+        const result = this.#writes.then(() => this.client.request(path, options));
+        this.#writes = result.then(() => {}, () => {});
+        return result;
+    }
+
+    // Reserve control slots for admission, identity checks and foreground reads.
+    #reads = 0;
+    #waiting: (() => void)[] = [];
+    async #read<T>(path: string, options: RequestOptions<T>): Promise<T> {
+        if (this.#reads >= 2) await new Promise<void>(resolve => this.#waiting.push(resolve));
+        else this.#reads++;
+        try {
+            return await this.client.request(path, options);
+        } finally {
+            const next = this.#waiting.shift();
+            if (next) next();
+            else this.#reads--;
+        }
+    }
+
     #decode(value: unknown): Upload {
         const u = upload(value);
         if (u.instance_id !== this.binding.instance_id) invalid();
@@ -39,7 +76,7 @@ export class TransferApi {
     }
 
     get(uploadId: string, signal: AbortSignal) {
-        return this.client.request(`/api/v1/uploads/${id(uploadId)}`, {
+        return this.#read(`/api/v1/uploads/${id(uploadId)}`, {
             status: 200,
             signal,
             timeoutMs: CONTROL_TIMEOUT,
@@ -52,7 +89,7 @@ export class TransferApi {
     }
 
     head(uploadId: string, signal: AbortSignal) {
-        return this.client.request(`/api/v1/uploads/${id(uploadId)}`, {
+        return this.#read(`/api/v1/uploads/${id(uploadId)}`, {
             method: 'HEAD',
             status: 200,
             signal,
@@ -62,7 +99,7 @@ export class TransferApi {
     }
 
     create(r: RecordValue, signal: AbortSignal) {
-        return this.client.request('/api/v1/uploads', {
+        return this.#write('/api/v1/uploads', {
             method: 'POST', status: [200, 201, 202], signal, timeoutMs: CONTROL_TIMEOUT,
             body: {
                 client_upload_id: r.client_upload_id,
@@ -99,7 +136,7 @@ export class TransferApi {
     }
 
     complete(u: Upload, signal: AbortSignal, target?: { parent_id: string; name: string }) {
-        return this.client.request(`/api/v1/uploads/${u.id}/complete`, {
+        return this.#write(`/api/v1/uploads/${u.id}/complete`, {
             method: 'POST',
             status: [200, 202],
             timeoutMs: CONTROL_TIMEOUT,
@@ -114,7 +151,7 @@ export class TransferApi {
     }
 
     hide(uploadId: string, signal: AbortSignal) {
-        return this.client.request(`/api/v1/uploads/${id(uploadId)}/history`, {
+        return this.#write(`/api/v1/uploads/${id(uploadId)}/history`, {
             method: 'PUT', status: 200, signal, body: {hidden: true}, decode: v => {
                 const r = object(v);
                 keys(r, ['id', 'hidden_at']);
@@ -125,7 +162,7 @@ export class TransferApi {
     }
 
     cancel(uploadId: string, signal: AbortSignal) {
-        return this.client.request(`/api/v1/uploads/${id(uploadId)}`, {
+        return this.#write(`/api/v1/uploads/${id(uploadId)}`, {
             method: 'DELETE',
             status: 204,
             signal,

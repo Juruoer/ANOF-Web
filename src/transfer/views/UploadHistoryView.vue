@@ -219,11 +219,26 @@ async function reupload(u: Upload) {
     }
 }
 
+async function downloadResult(u: Upload): Promise<void> {
+    try {
+        const node = await props.drive.node(u.result_node_id!, controller.signal);
+        if (!alive) return;
+        if (node.kind !== 'file' || node.space_id !== u.space_id || node.sha256 !== u.actual_sha256) {
+            notify('文件与上传记录不一致，请在文件管理中核对。', 'warning');
+            return;
+        }
+        downloadFile(node.id);
+    } catch (e) {
+        if (alive) notify(e instanceof ApiError && e.status === 404
+            ? '文件不可用，可能已移入回收站或被删除，请检查回收站。' : describeFailure(e), 'warning');
+    }
+}
+
 function actions(u: Upload): RowAction[] {
     if (u.state === 'COMPLETED')
         return [{
             label: '下载',
-            run: () => downloadFile(u.result_node_id!),
+            run: () => downloadResult(u),
             disabled: !!u.result_deleted_at,
             reason: '历史文件已删除。'
         }, {
@@ -251,7 +266,7 @@ function actions(u: Upload): RowAction[] {
         label: '取消上传',
         disabled,
         reason,
-        run: () => confirm(`取消上传：${u.name}`, '确认取消后隐藏记录；若任务已完成或取消被拒绝，则保留记录。', '确认取消上传', () => p ? props.store.cancelItem(p) : props.store.hideServer(u.id, true))
+        run: () => confirm('取消上传', `是否取消上传 ${u.name}？`, '确认', () => p ? props.store.cancelItem(p) : props.store.hideServer(u.id, true))
     };
     if (u.state === 'READY' && u.last_error)
         return [{
@@ -259,7 +274,7 @@ function actions(u: Upload): RowAction[] {
                 void perform(() => retarget(u));
             }
         }, cancel];
-    if (status(u) === '正在上传')
+    if (status(u) === '正在上传' || (p?.state === '等待上传' && !props.store.canPrioritize(p)))
         return [{
             label: '暂停上传', disabled, reason, run: () => {
                 if (job)

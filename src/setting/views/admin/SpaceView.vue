@@ -6,11 +6,12 @@ import {committedUsage} from '../../protocol.ts';
 import {formatBytes} from '../../../components/quantity.ts';
 import {dateText} from '../../../components/table.ts';
 
+import ResourcesDialog from '../../components/ResourcesDialog.vue';
 import LimitsDialog from '../../components/LimitsDialog.vue';
 import type {AdminPageContext} from '../../page.ts';
 
 const props = defineProps<{ context: AdminPageContext; quota: ManagedQuota; storage: Storage }>();
-const budget = ref(false);
+const budget = ref(false), rates = ref(false);
 async function saveBudget(values: string[]) {
     const store = props.context.s.value;
     await store.run(() => store.api.setStorage(props.storage, values[0]!), '内容预算已更新。');
@@ -52,6 +53,8 @@ const storageFacts = computed(() => {
     </template>
   </dl>
   <ElButton @click="budget=true">修改内容预算</ElButton>
+  <ElButton @click="rates=true">修改实例默认速率</ElButton>
+  <ResourcesDialog v-if="rates" :api="context.s.value.api" @close="rates=false"/>
   <LimitsDialog v-if="budget" title="修改内容预算" :fields="[['内容预算（字节）',storage.content_budget_bytes]]"
                 :save="saveBudget" @close="budget=false"/>
 </template>

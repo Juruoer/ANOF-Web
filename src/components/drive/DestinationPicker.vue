@@ -24,7 +24,7 @@ function spaceKind(id: string) {
     <legend>选择目标目录</legend>
     <div v-if="state.kind==='spaces'" class="dialog-actions">
       <ElButton v-for="space in spaces" :key="space.id" @click="open(space.root_node_id)">
-        {{ space.kind === 'private' ? '目标：我的空间' : '目标：公共空间' }}
+        {{ space.kind === 'private' ? '目标：个人空间' : '目标：公共空间' }}
       </ElButton>
     </div>
     <p v-else-if="state.kind==='loading'">正在读取目标目录…</p>

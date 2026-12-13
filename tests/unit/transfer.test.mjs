@@ -17,7 +17,7 @@ const rec={...binding,record_version:1,client_upload_id:C,upload_id:U,space_id:I
 const h=u=>({offset:u.offset,length:u.length,state:u.state,expires_at:u.expires_at});
 function fixture(overrides={}) {
  const calls=[], rows=[];let current={...base};const uploads=new Map();
- const api={binding,client:{request:async()=>({...profile,instance_id:INSTANCE})},create:async r=>{uploads.set(current.id,current);calls.push('create');current={...base,id:calls.filter(c=>c==='create').length===1?U:crypto.randomUUID(),client_upload_id:r.client_upload_id,length:r.size,name:r.name,original_name:r.name,target_path:{status:'available',segments:[r.name]}};return current;},get:async id=>{calls.push('get');uploads.set(current.id,current);current=uploads.get(id??current.id)??current;return current;},head:async()=>{calls.push('head');return h(current);},list:async()=>({items:[current],next_cursor:null}),patch:async(u,body)=>{calls.push(`patch:${u.offset}:${body.size}`);current={...current,offset:String(Number(u.offset)+body.size)};return current.offset;},complete:async()=>{calls.push('complete');current={...current,state:'COMPLETED',actual_sha256:SHA,result_node_id:U,terminal_at:time};return current;},cancel:async()=>{calls.push('cancel');current={...current,state:'CANCELLED',terminal_at:time};},...overrides};
+ const api={binding,policy:async()=>({limit:1,rate:0}),capacity:async()=>null,client:{request:async()=>({...profile,instance_id:INSTANCE})},create:async r=>{uploads.set(current.id,current);calls.push('create');current={...base,id:calls.filter(c=>c==='create').length===1?U:crypto.randomUUID(),client_upload_id:r.client_upload_id,length:r.size,name:r.name,original_name:r.name,target_path:{status:'available',segments:[r.name]}};return current;},get:async id=>{calls.push('get');uploads.set(current.id,current);current=uploads.get(id??current.id)??current;return current;},head:async id=>{calls.push('head');return h(id===current.id?current:uploads.get(id)??current);},list:async()=>({items:[current],next_cursor:null}),patch:async(u,body)=>{calls.push(`patch:${u.offset}:${body.size}`);uploads.set(current.id,current);current={...u,offset:String(Number(u.offset)+body.size)};return current.offset;},complete:async u=>{calls.push('complete');uploads.set(current.id,current);current={...u,state:'COMPLETED',actual_sha256:SHA,result_node_id:U,terminal_at:time};return current;},cancel:async()=>{calls.push('cancel');current={...current,state:'CANCELLED',terminal_at:time};},...overrides};
  const records={list:async()=>rows,put:async r=>{rows.push(structuredClone(r));},remove:async()=>{calls.push('remove');}};
  const store=new TransferStore(api,records,async()=>SHA,async(_r,action)=>action());
  return {store,api,records,calls,rows,set:u=>{current=u;}};
@@ -34,10 +34,10 @@ test('HEAD has no JSON body and is not a mutation; header disagreement stops rec
  const denied=new TransferApi(new ApiClient(binding.origin,async()=>new Response(null,{status:404})),binding);
  await assert.rejects(denied.head(U,new AbortController().signal),e=>e.status===404&&e.code==='');
 });
-test('raw PATCH preserves shared write admission, binary type, exact confirmation and finite policy',async()=>{
+test('raw PATCH preserves per-upload write admission, binary type, exact confirmation and finite policy',async()=>{
  let finish;const client=new ApiClient(binding.origin,async(_p,init)=>{assert.equal(init.headers.get('Content-Type'),'application/offset+octet-stream');assert.equal(init.headers.has('Content-Length'),false);assert.equal(init.body.size,3);return new Promise(r=>finish=r);});
  const api=new TransferApi(client,binding);const pending=api.patch(base,new Blob(['abc']),new AbortController().signal);
- await assert.rejects(client.request('/api/v1/nodes',{method:'POST',status:201,body:{},decode:v=>v}),e=>e.kind==='busy');
+ await assert.rejects(api.patch(base,new Blob(['abc']),new AbortController().signal),e=>e.kind==='busy');
  finish(new Response(null,{status:204,headers:{'Upload-Offset':'3'}}));assert.equal(await pending,'3');assert.equal(PATCH_TIMEOUT,375000);
  const bad=new TransferApi(new ApiClient(binding.origin,async()=>new Response(null,{status:204,headers:{'Upload-Offset':'2'}})),binding);
  await assert.rejects(bad.patch(base,new Blob(['abc']),new AbortController().signal),e=>e.kind==='unknown');
@@ -48,10 +48,10 @@ test('records reject extra credential fields, corrupt quantities and unsupported
  const old={...rec,created_at:'2020-01-01T00:00:00.000000Z',updated_at:'2020-01-01T00:00:00.000000Z'};
  assert.equal(retained([{...old,state:'COMPLETED'},{...old,state:'UNCERTAIN'}]).length,1);
 });
-test('queue bound is atomic, files are not hashed eagerly, and slices stay at one MiB',async()=>{
+test('queue accepts more than sixteen files, files are not hashed eagerly, and slices stay at one MiB',async()=>{
  const f=fixture();let hashes=0;const store=new TransferStore(f.api,f.records,async()=>{hashes++;return SHA;},async(_r,a)=>a());
  const files=Array.from({length:16},()=>new File(['abc'],'test.txt'));store.enqueue(files,{space_id:ID,id:ID});assert.equal(hashes,0);
- assert.throws(()=>store.enqueue([files[0]],{space_id:ID,id:ID}));assert.equal(store.queue.length,16);store.clearQueue();
+ store.enqueue([files[0]],{space_id:ID,id:ID});assert.equal(store.queue.length,17);store.clearQueue();
  store.enqueue([new File([new Uint8Array(BLOCK+7)],'test.txt')],{space_id:ID,id:ID});await store.start();
  assert.deepEqual(f.calls.filter(c=>c.startsWith('patch')),['patch:0:1048576','patch:1048576:7']);assert.equal(hashes,1);
 });
@@ -158,7 +158,7 @@ test('local terminal timestamps tolerate ahead, behind and rollback clocks witho
   f.records.put=async value=>{saved=record(value);};
   f.records.list=async()=>saved?[structuredClone(saved)]:[];
   const complete=f.api.complete;
-  f.api.complete=async()=>{t.mock.timers.setTime(server+offset-60_000);return complete();};
+  f.api.complete=async u=>{t.mock.timers.setTime(server+offset-60_000);return complete(u);};
   f.store.enqueue([new File(['abc'],'test.txt')],{space_id:ID,id:ID});await f.store.start();
   assert.equal(saved.state,'COMPLETED');assert.equal(f.store.phase,'上传已确认');
   assert.equal(Date.parse(saved.created_at),server+offset);assert.equal(saved.updated_at,saved.created_at);
@@ -234,27 +234,62 @@ test('upload notifications require confirmed publication and do not repeat on in
  assert.deepEqual(warnings,[{name:'unknown.txt',kind:'warning'}]);assert.equal(uncertain.calls.includes('complete'),false);uncertain.store.destroy();
 });
 
-test('all selected files receive durable server records before the first payload and only one payload runs',async()=>{
+test('each file is admitted before its payload and a single slot serializes sends',async()=>{
  const f=fixture();let active=0,peak=0;
- const patch=f.api.patch;f.api.patch=async(...args)=>{active++;peak=Math.max(peak,active);assert.equal(f.calls.filter(c=>c==='create').length,3);try{return await patch(...args);}finally{active--;}};
+ const patch=f.api.patch;f.api.patch=async(...args)=>{active++;peak=Math.max(peak,active);assert.ok(f.store.progress.some(p=>p.upload_id===args[0].id));try{return await patch(...args);}finally{active--;}};
  f.store.enqueue(['a','b','c'].map(name=>new File(['abc'],name)),{space_id:ID,id:ID});await f.store.start();
  assert.equal(peak,1);assert.equal(f.store.progress.filter(p=>p.state==='上传完成').length,3);assert.equal(f.store.pending,false);
 });
 
-test('pausing the active item schedules the next admitted item without resuming the user-paused one',async()=>{
- const f=fixture();let entered,finished;const waiting=new Promise(r=>entered=r),done=new Promise(r=>finished=r);const patch=f.api.patch,complete=f.api.complete;
- f.api.patch=async(u,body,signal)=>{if(u.name==='a'){entered();return new Promise((_resolve,reject)=>signal.addEventListener('abort',()=>reject(new ApiError('unknown')),{once:true}));}return patch(u,body,signal);};
- f.api.complete=async(...args)=>{const result=await complete(...args);if(result.name==='b')finished();return result;};
- f.store.enqueue(['a','b'].map(name=>new File(['abc'],name)),{space_id:ID,id:ID});const work=f.store.start();await waiting;
- const first=f.store.queue.find(j=>j.name==='a');f.store.pauseJob(first);await work;await done;
- assert.equal(first.paused,true);assert.equal(first.progress.state,'已暂停');assert.equal(f.calls.filter(c=>c==='create').length,2);f.store.destroy();
+test('pause retains the slot through confirmation and stops before another PATCH or publication', async () => {
+ for (const size of [3,5000]) {
+  const f=fixture({policy:async()=>({limit:1,rate:1})});
+  const entered=Promise.withResolvers(),release=Promise.withResolvers(),patch=f.api.patch;
+  const sent=[];
+  f.api.patch=async(u,body,signal)=>{
+   sent.push(u.name);
+   if(u.name==='a'){entered.resolve(signal);await release.promise;}
+   return patch(u,body);
+  };
+  f.store.enqueue([new File([new Uint8Array(size)],'a'),new File(['abc'],'b')],{space_id:ID,id:ID});
+  const work=f.store.start();
+  const signal=await entered.promise;
+  await new Promise(resolve=>setImmediate(resolve));
+  const first=f.store.queue.find(j=>j.name==='a');
+  f.store.pauseJob(first);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(signal.aborted,false);
+  assert.deepEqual(sent,['a']);
+  assert.equal(f.store.progress[1].state,'等待上传');
+  release.resolve();
+  await work;
+  assert.deepEqual(sent,['a','b']);
+  assert.equal(first.progress.confirmed,String(Math.min(4096,size)));
+  assert.equal(first.paused,true);
+  assert.equal(first.progress.state,'已暂停');
+  assert.equal(f.calls.filter(c=>c==='complete').length,1);
+  assert.equal(f.calls.filter(c=>c==='create').length,2);
+  f.store.destroy();
+ }
 });
 
 test('failed priority verification never aborts the active upload',async()=>{
  const f=fixture();let entered,release;const waiting=new Promise(r=>entered=r);const patch=f.api.patch;
  f.api.patch=async(u,body,signal)=>{if(u.name==='a'){entered();await new Promise(r=>release=r);assert.equal(signal.aborted,false);}return patch(u,body,signal);};
  f.store.enqueue(['a','b'].map(name=>new File(['abc'],name)),{space_id:ID,id:ID});const work=f.store.start();await waiting;
- f.store.hash=async()=> 'b'.repeat(64);await assert.rejects(f.store.prioritize(f.store.queue.find(j=>j.name==='b')),/验证失败/);release();await work;assert.equal(f.store.queue.length,0);
+ await new Promise(resolve=>setImmediate(resolve));
+ const check=Promise.withResolvers();
+ f.store.hash=async()=>check.promise;
+ const b=f.store.queue.find(j=>j.name==='b');
+ const priority=f.store.prioritize(b);
+ assert.equal(f.store.panelQueue[0],b);
+ assert.equal(f.store.queue[0].name,'a');
+ assert.equal(f.store.canPrioritize(b.progress),false);
+ check.resolve('b'.repeat(64));
+ await assert.rejects(priority,/验证失败/);
+ assert.equal(f.store.panelQueue[0].name,'a');
+ assert.equal(f.store.canPrioritize(b.progress),true);
+ release();await work;assert.equal(f.store.queue.length,0);
 });
 
 test('cancel-and-hide failure keeps confirmed cancelled state and only reattempts hide on explicit request',async()=>{
@@ -270,7 +305,7 @@ test('identity failure does not automatically retry the scheduler',async()=>{
 
 test('explicit creation rejection releases every File and leaves no phantom panel or recovery lookup',async()=>{
  let creates=0,lookups=0;
- const f=fixture({create:async()=>{creates++;throw new ApiError('rejected',429,'UPLOAD_LIMIT_REACHED');},list:async()=>{lookups++;return {items:[],next_cursor:null};}});
+ const f=fixture({create:async()=>{creates++;throw new ApiError('rejected',409,'QUOTA_EXCEEDED');},list:async()=>{lookups++;return {items:[],next_cursor:null};}});
  const files=Array.from({length:13},(_,i)=>new File(['x'],`test-${i}.md`));
  f.store.enqueue(files,{space_id:ID,id:ID});
  assert.equal(f.store.progress.length,0);
@@ -280,4 +315,198 @@ test('explicit creation rejection releases every File and leaves no phantom pane
  assert.equal(f.store.pending,false);assert.deepEqual(f.store.progress,[]);
  f.store.enqueue(files,{space_id:ID,id:ID});
  f.store.destroy();
+});
+
+test('two payload slots share a slow account; active capacity defers hashing and refills in order',async()=>{
+ const gate=Promise.withResolvers(),started=Promise.withResolvers();
+ const hashes=[],active=new Set(),sizes=[];
+ let count=0,peak=0,queries=0;
+ const f=fixture({policy:async()=>({limit:2,rate:1}),capacity:async()=>{
+  queries++;
+  return {active:String(count),activeLimit:2,records:'0',recordLimit:0};
+ }});
+ f.store.hash=async file=>{hashes.push(file.name);return SHA;};
+ const {create,complete,patch}=f.api;
+ f.api.create=async r=>{count++;return create(r);};
+ f.api.complete=async u=>{count--;return complete(u);};
+ f.api.patch=async(u,body)=>{
+  assert.ok(!active.has(u.id));active.add(u.id);sizes.push(body.size);
+  peak=Math.max(peak,active.size);
+  if(active.size===2)started.resolve();
+  await gate.promise;
+  active.delete(u.id);
+  return patch(u,body);
+ };
+ f.store.enqueue(['a','b','c','d'].map(name=>new File([new Uint8Array(32000)],name)),{space_id:ID,id:ID});
+ const work=f.store.start();
+ await started.promise;
+ assert.deepEqual(hashes,['a','b']);
+ assert.deepEqual(f.store.progress.slice(2).map(p=>p.state),['待登记','待登记']);
+ const third=f.store.progress[2];
+ await f.store.cancelItem(f.store.progress[3]);
+ gate.resolve();await work;
+ assert.equal(peak,2);assert.equal(Math.max(...sizes),2048);
+ assert.deepEqual(hashes,['a','b','c']);assert.equal(f.store.progress[2],third);
+ assert.equal(queries,3);assert.equal(f.store.progress.filter(p=>p.terminal).length,3);
+ assert.equal(f.store.pending,false);
+});
+
+test('server admission limits stop the batch and keep only removable local pending entries',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ for(const reason of ['USER_ACTIVE','INSTANCE_ACTIVE','USER_RECORDS','INSTANCE_RECORDS']){
+  let attempts=0;
+  const f=fixture({create:async()=>{attempts++;throw new ApiError('rejected',429,'UPLOAD_LIMIT_REACHED',reason);}});
+  f.store.enqueue(['a','b'].map(name=>new File(['abc'],name)),{space_id:ID,id:ID});
+  await f.store.start();
+  assert.equal(attempts,1);assert.deepEqual(f.calls,['remove']);
+  assert.ok(f.store.progress.every(p=>!p.upload_id&&!p.client_upload_id&&p.state==='待登记'));
+  t.mock.timers.tick(reason.endsWith('RECORDS')?59000:2000);
+  assert.equal(attempts,1);
+  for(const p of [...f.store.progress])await f.store.cancelItem(p);
+  t.mock.timers.tick(300000);
+  assert.equal(attempts,1);assert.equal(f.store.pending,false);f.store.destroy();
+ }
+});
+
+test('explicit PATCH saturation checks accepted offset before continuing; unknown outcome never replays',async()=>{
+ for(const [status,code] of [[409,'UPLOAD_BUSY'],[429,'UPLOAD_CONCURRENCY_LIMIT_REACHED'],[503,'TEMPORARILY_UNAVAILABLE']]){
+  const f=fixture();let calls=0;
+  const patch=f.api.patch;
+  f.api.patch=async(u,body)=>{
+   if(!calls++){f.set({...u,offset:'1'});throw new ApiError(status===503?'unknown':'rejected',status,code);}
+   return patch(u,body);
+  };
+  f.store.enqueue([new File(['abc'],'a')],{space_id:ID,id:ID});
+  await f.store.start();
+  assert.deepEqual(f.calls.slice(-4),['get','head','patch:1:2','complete']);
+ }
+});
+
+test('binary admission reserves control capacity and identity teardown waits for all distinct uploads',async()=>{
+ const pending=[];
+ const client=new ApiClient(binding.origin,async(_path,init)=>{
+  if(init.method!=='PATCH')return new Response(null,{status:204});
+  const gate=Promise.withResolvers();
+  pending.push(gate);
+  await gate.promise;
+  return new Response(null,{status:204,headers:{'Upload-Offset':'3'}});
+ });
+ const api=new TransferApi(client,binding);
+ const send=()=>api.patch({...base,id:crypto.randomUUID()},new Blob(['abc']),new AbortController().signal);
+ const requests=Array.from({length:16},send);
+ await assert.rejects(send(),e=>e.kind==='busy');
+ await client.request('/api/v1/nodes',{method:'POST',status:204,body:{},decode:()=>undefined});
+ let retired=false;
+ const barrier=client.waitForMutation().then(()=>{retired=true;});
+ for(const gate of pending.slice(1))gate.resolve();
+ await Promise.all(requests.slice(1));assert.equal(retired,false);
+ pending[0].resolve();await Promise.all(requests);await barrier;assert.equal(retired,true);
+});
+
+test('registration rejection exposes only known capacity reasons',async()=>{
+ for(const reason of ['USER_ACTIVE','INSTANCE_ACTIVE','USER_RECORDS','INSTANCE_RECORDS','other']){
+  const client=new ApiClient(binding.origin,async()=>json({error:{
+   code:'UPLOAD_LIMIT_REACHED',message:'limited',request_id:ID,details:{reason}
+  }},429));
+  await assert.rejects(new TransferApi(client,binding).create(rec,new AbortController().signal),
+   e=>e.kind==='rejected'&&e.status===429&&e.reason===(reason==='other'?'':reason));
+ }
+});
+
+test('a remote active slot is rechecked on backoff; removing the file during deferred hashing aborts preparation',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ let reads=0;
+ const f=fixture({capacity:async()=>({active:++reads===1?'1':'0',activeLimit:1,recordLimit:0,records:'1'})});
+ const hashing=Promise.withResolvers();
+ f.store.hash=async(_file,signal)=>{
+  hashing.resolve(signal);
+  return new Promise((_resolve,reject)=>signal.addEventListener('abort',()=>reject(Error('stopped')),{once:true}));
+ };
+ f.store.enqueue([new File(['abc'],'a')],{space_id:ID,id:ID});
+ await f.store.start();assert.equal(reads,1);assert.equal(f.store.progress[0].state,'待登记');
+ t.mock.timers.tick(3000);
+ const signal=await hashing.promise;
+ await f.store.cancelItem(f.store.progress[0]);await f.store.start();
+ assert.ok(signal.aborted);assert.equal(f.store.pending,false);
+ t.mock.timers.tick(60000);assert.equal(reads,2);assert.deepEqual(f.calls,[]);
+});
+
+test('a reconciled publication emits the final parent once; historical inspection and byte progress are silent', async () => {
+    const f = fixture();
+    let saved = {...rec, state:'UNCERTAIN'};
+    f.records.list = async () => [saved];
+    f.records.put = async r => { saved = r; };
+    const events = [];
+    f.store.onPublished(event => events.push(event));
+    f.set({...base, offset:'3'});
+    await f.store.inspect(saved);
+    assert.deepEqual(events, []);
+    const completed = {...base, offset:'3', state:'COMPLETED', parent_id:U, actual_sha256:SHA, result_node_id:C, terminal_at:time};
+    f.set(completed);
+    await f.store.inspect(saved);
+    await f.store.inspect(rec);
+    await f.store.observeTerminal(completed);
+    assert.deepEqual(events, [{...binding, upload_id:U, space_id:ID, parent_id:U}]);
+    f.store.destroy();
+});
+
+test('priority displaces the tail ahead of older waiters while later admission is hashing', async () => {
+ const f=fixture({policy:async()=>({limit:2,rate:1})});
+ const hashing=Promise.withResolvers(),finishHash=Promise.withResolvers();
+ const gates=new Map(['a','b','c','d'].map(name=>[name,Promise.withResolvers()]));
+ const patch=f.api.patch,starts=[];
+ f.store.hash=async file=>{
+  if(file.name==='e'){hashing.resolve();await finishHash.promise;}
+  return SHA;
+ };
+ f.api.patch=async(u,body)=>{
+  starts.push(u.name);
+  await gates.get(u.name)?.promise;
+  return patch(u,body);
+ };
+ f.store.enqueue(['a','b','c','d','e'].map(name=>new File([new Uint8Array(3000)],name)),{space_id:ID,id:ID});
+ const work=f.store.start();
+ await hashing.promise;
+ await f.store.prioritize(f.store.queue.find(j=>j.name==='d'));
+ assert.deepEqual(f.store.queue.map(j=>j.name),['d','a','b','c','e']);
+ assert.equal(f.store.canPrioritize(f.store.queue[0].progress),false);
+ assert.equal(f.store.canPrioritize(f.store.queue[3].progress),true);
+ gates.get('b').resolve();
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.deepEqual(starts,['a','b','d']);
+ assert.equal(f.store.queue.find(j=>j.name==='b').progress.state,'等待上传');
+ gates.get('d').resolve();
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.deepEqual(starts.slice(0,6),['a','b','d','d','b','c']);
+ for(const gate of gates.values())gate.resolve();
+ finishHash.resolve();
+ await work;
+ assert.equal(f.store.pending,false);
+});
+
+test('restoring a second slot wakes a waiting upload while the first is still sending', async t => {
+ let elapsed=0, policyReads=0, attempts=0;
+ t.mock.method(performance,'now',()=>elapsed);
+ const f=fixture({policy:async()=>{policyReads++;return {limit:2,rate:1};}});
+ const first=Promise.withResolvers(), finish=Promise.withResolvers(), patch=f.api.patch;
+ f.api.patch=async(u,body)=>{
+  if(u.name==='a') await (u.offset==='0'?first:finish).promise;
+  if(u.name==='b' && ++attempts<=2)throw new ApiError('rejected',429,'UPLOAD_CONCURRENCY_LIMIT_REACHED');
+  return patch(u,body);
+ };
+ const parked=Promise.withResolvers();
+ f.store.subscribe(()=>{
+  if(attempts===2 && f.store.progress[1]?.state==='等待上传')parked.resolve();
+ });
+ f.store.enqueue(['a','b'].map(name=>new File([new Uint8Array(3000)],name)),{space_id:ID,id:ID});
+ const work=f.store.start();
+ await parked.promise;
+ elapsed=16000;
+ first.resolve();
+ await new Promise(resolve=>setImmediate(resolve));
+ const beforeCompletion=attempts;
+ finish.resolve();
+ await work;
+ assert.equal(policyReads,2);
+ assert.ok(beforeCompletion>2,'a policy increase must dispatch without finishing or pausing a');
 });

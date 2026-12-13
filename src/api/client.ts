@@ -61,7 +61,8 @@ export class ApiClient {
     canRequest: (path: string, options: RequestOptions<unknown>) => boolean = () => true;
     #active = 0;
     #writing = false;
-    #mutationRetired: Promise<void> = Promise.resolve();
+    #patches = new Set<string>();
+    #mutations = new Set<Promise<void>>();
     #epoch = 0;
     #reads = new Set<AbortController>();
 
@@ -76,7 +77,7 @@ export class ApiClient {
     async waitForMutation(): Promise<void> {
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
-            await Promise.race([this.#mutationRetired, new Promise<never>((_resolve, reject) => {
+            await Promise.race([Promise.all(this.#mutations), new Promise<never>((_resolve, reject) => {
                 timer = setTimeout(() => reject(new ApiError('busy')), 5000);
             })]);
         } finally {
@@ -96,7 +97,11 @@ export class ApiClient {
         const timeoutMs = options.timeoutMs ?? this.timeoutMs;
         if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 375_000) throw new ApiError('local');
         if (!path.startsWith('/api/v1/') || path.includes('\\') || path.includes('#') || new URL(path, this.origin).pathname !== path.split('?')[0]) throw new ApiError('local');
-        if (this.#active >= 6 || (writing && this.#writing)) throw new ApiError('busy');
+        const payload = options.rawBody !== undefined;
+        if (payload) {
+            if (!/^\/api\/v1\/uploads\/[a-f0-9-]{36}$/u.test(path)) throw new ApiError('local');
+            if (this.#patches.size >= 16 || this.#patches.has(path)) throw new ApiError('busy');
+        } else if (this.#active >= 6 || (writing && this.#writing)) throw new ApiError('busy');
         if (options.signal?.aborted) throw new ApiError('cancelled');
         const headers = new Headers({Accept: 'application/json'});
         let body: string | Blob | undefined;
@@ -129,13 +134,18 @@ export class ApiClient {
         options.signal?.addEventListener('abort', abort, {once: true});
         const timer = setTimeout(abort, timeoutMs);
         const epoch = this.#epoch;
-        this.#active++;
+        if (payload) this.#patches.add(path);
+        else this.#active++;
         let retire: (() => void) | undefined;
         if (writing) {
-            this.#writing = true;
-            this.#mutationRetired = new Promise<void>(resolve => {
-                retire = resolve;
+            if (!payload) this.#writing = true;
+            const pending = new Promise<void>(resolve => {
+                retire = () => {
+                    this.#mutations.delete(pending);
+                    resolve();
+                };
             });
+            this.#mutations.add(pending);
         } else this.#reads.add(controller);
         let response: Response | undefined;
         try {
@@ -162,11 +172,14 @@ export class ApiClient {
                 const code = text(error.code, 80, 1);
                 text(error.message, 4096);
                 id(error.request_id);
-                object(error.details);
+                const details = object(error.details);
+                const reason = code === 'UPLOAD_LIMIT_REACHED' && typeof details.reason === 'string' &&
+                    ['USER_ACTIVE', 'INSTANCE_ACTIVE', 'USER_RECORDS', 'INSTANCE_RECORDS'].includes(details.reason)
+                    ? details.reason : '';
                 if (!/^[A-Z][A-Z0-9_]*$/u.test(code)) invalid();
                 if (epoch !== this.#epoch) throw new ApiError(writing ? 'unknown' : 'stale');
                 if (response.status === 401 && code === 'UNAUTHENTICATED' && options.identity !== false && epoch === this.#epoch) this.onUnauthenticated();
-                throw new ApiError(writing && (response.status >= 500 || code === 'COMMIT_OUTCOME_UNKNOWN') ? 'unknown' : 'rejected', response.status, code);
+                throw new ApiError(writing && (response.status >= 500 || code === 'COMMIT_OUTCOME_UNKNOWN') ? 'unknown' : 'rejected', response.status, code, reason);
             }
             if (!(typeof options.status === 'number' ? [options.status] : options.status).includes(response.status)) return invalid();
             const value: unknown = response.status === 204 || method === 'HEAD' ? undefined : await readJson(response, controller.signal, options.responseLimit);
@@ -182,9 +195,10 @@ export class ApiClient {
             clearTimeout(timer);
             options.signal?.removeEventListener('abort', abort);
             this.#reads.delete(controller);
-            this.#active--;
+            if (payload) this.#patches.delete(path);
+            else this.#active--;
             if (writing) {
-                this.#writing = false;
+                if (!payload) this.#writing = false;
                 retire?.();
             }
             if (response?.body && !response.body.locked) void response.body.cancel().catch(() => {

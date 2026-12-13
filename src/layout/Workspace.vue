@@ -50,13 +50,13 @@ function openRoot() {
 
 const currentView = ref<{ busy?: boolean; refresh: () => Promise<void> | void }>();
 const refreshDisabled = computed(() => Boolean(files.value?.busy.value || currentView.value?.busy ||
-    (!files.value && !currentView.value && !['account', 'password'].includes(props.app.page?.route ?? ''))));
+    (!files.value && !currentView.value && props.app.page?.route !== 'password')));
 
 async function refresh() {
     if (props.app.blocked || refreshDisabled.value) return;
     if (files.value) await files.value.refresh();
     else if (currentView.value) await currentView.value.refresh();
-    else if (props.app.page?.route === 'account' || props.app.page?.route === 'password')
+    else if (props.app.page?.route === 'password')
         await props.app.identity.refreshProfile();
 }
 
@@ -103,13 +103,13 @@ function guard(event: Event) {
         <LoginView v-if="route==='login'" :store="app.identity"/>
         <RegisterView v-else-if="route==='register'" :store="app.identity"/>
         <FilesView v-else-if="(route==='private/files' || route==='public/files') && files && app.upload"
-                   :context="files" :transfers="app.upload"/>
+                   :context="files" :transfers="app.upload" :blocked="app.blocked"/>
         <TrashView v-else-if="(route==='private/trash' || route==='public/trash') && files" :context="files"/>
         <UploadHistoryView v-else-if="route==='transfers' && app.drive && app.upload" ref="currentView"
                            :drive="app.drive" :store="app.upload"/>
         <UploadView v-else-if="route==='upload' && app.drive && app.upload" ref="currentView"
                     :drive="app.drive" :store="app.upload"/>
-        <ProfileView v-else-if="route==='account'" :store="app.identity"/>
+        <ProfileView ref="currentView" v-else-if="route==='account'" :store="app.identity"/>
         <PasswordView v-else-if="route==='password'" :store="app.identity"/>
         <CapacityView v-else-if="route==='capacity' && app.drive" ref="currentView"
                       :api="app.drive" @quota="app.quota=$event"/>

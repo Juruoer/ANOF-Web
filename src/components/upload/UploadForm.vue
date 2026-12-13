@@ -50,8 +50,8 @@ onBeforeUnmount(() => {
 });
 
 function select(selected: File[]) {
-    if (selected.length > 16 || props.repeat && selected.length !== 1) {
-        notify(props.repeat ? '重新上传请选择一个文件。' : '最多选择 16 个文件。', 'warning');
+    if (props.repeat && selected.length !== 1) {
+        notify('重新上传请选择一个文件。', 'warning');
         return;
     }
     files.value = selected;
@@ -92,7 +92,7 @@ defineExpose({refresh, submit, ready: computed(() => !!target.value && !!files.v
 <template>
   <component :is="inDialog ? 'div' : 'form'" class="upload-fields" @submit.prevent="submit">
     <label>
-      选择上传文件（最多 16 个）
+      选择上传文件
       <input ref="fileInput" type="file" :multiple="!repeat" @change="choose"/>
     </label>
     <div class="upload-drop" @dragover.prevent @drop.prevent="drop">拖放文件到此处，或使用文件选择按钮</div>

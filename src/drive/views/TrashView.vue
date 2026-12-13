@@ -8,7 +8,8 @@ import {cursorPagination, dateText, type TableOptions} from '../../components/ta
 import type {Trash} from '../protocol.ts';
 
 const {context} = defineProps<{ context: DrivePageContext }>();
-const {s, busy, operation, confirm} = context;
+const {s, space, busy, operation, confirm} = context;
+const trashName = computed(() => space.value?.kind === 'public' ? '公共回收站' : '个人回收站');
 
 function trashBatch(items: Trash[], purge: boolean) {
     confirm(purge ? '永久删除所选项' : '恢复所选项', `处理 ${items.length} 项，各项独立生效。`,
@@ -16,8 +17,8 @@ function trashBatch(items: Trash[], purge: boolean) {
 }
 
 const trashOptions = computed<TableOptions<Trash>>(() => ({
-    label: '回收站',
-    emptyText: '回收站为空。',
+    label: trashName.value,
+    emptyText: `${trashName.value}为空。`,
     pagination: cursorPagination(s.value),
     rows: s.value.trash,
     sort: s.value.sort,

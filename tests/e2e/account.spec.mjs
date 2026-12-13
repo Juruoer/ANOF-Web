@@ -64,9 +64,21 @@ test('invitation registration requires separate login; password revokes session'
   await page.getByLabel('当前密码', { exact: true }).fill(password);
   await page.getByLabel('新密码', { exact: true }).fill(next);
   await page.getByLabel('确认新密码', { exact: true }).fill(next);
+  const changed = page.waitForResponse(r => r.url().endsWith('/api/v1/users/me/password') && r.request().method() === 'POST');
   await page.getByRole('button', { name: '确认修改密码' }).click();
+  const response = await changed;
+  expect(response.status()).toBe(204);
+  const clearing = await response.headerValue('set-cookie');
+  expect(Boolean(clearing?.includes('__Host-anof_session=;') && clearing.includes('Max-Age=0'))).toBe(true);
   await expect(notice(page, '密码已更新')).toContainText('密码已更新');
-  await expect.poll(async () => (await context.cookies()).some(cookie => cookie.name === '__Host-anof_session'), { timeout: 5000 }).toBe(false);
+  try {
+    await expect.poll(async () => (await context.cookies()).some(cookie => cookie.name === '__Host-anof_session'), { timeout: 5000 }).toBe(false);
+  } catch (error) {
+    const current = (await context.cookies()).find(c => c.name === '__Host-anof_session');
+    test.info().annotations.push({type:'safe-failure', description:'Password change cookie: clear header received; present='+
+      Boolean(current)+'; empty='+ (current?.value === '')+'; original='+ (current?.value === oldSession.value)});
+    throw error;
+  }
   await context.addCookies([oldSession]);
   expect(await page.evaluate(async () => (await fetch('/api/v1/users/me')).status)).toBe(401);
   await context.clearCookies();

@@ -22,14 +22,14 @@ async function api(page,path,method='GET',body,etag){
 async function open(page){await page.getByRole('menuitem',{name:'上传管理',exact:true}).click();await expect(page.getByRole('heading',{name:'上传历史',exact:true})).toBeVisible();}
 async function target(page){
  await closeDialogs(page);await page.locator('.sidebar').getByRole('menuitem',{name:'上传文件',exact:true}).click();
- await panel(page).getByRole('button',{name:'目标：我的空间',exact:true}).click();await expect(panel(page).getByRole('navigation',{name:'当前目标路径'})).toBeVisible();
+ await panel(page).getByRole('button',{name:'目标：个人空间',exact:true}).click();await expect(panel(page).getByRole('navigation',{name:'当前目标路径'})).toBeVisible();
 }
 async function enqueue(page,name,bytes){
  lastName.set(page,name);
  if(new URL(page.url()).hash!=='#/upload')await target(page);
  const uploadPage=panel(page);
  await expect(page.getByRole('heading',{name:'上传文件',exact:true})).toBeVisible();
- await uploadPage.getByLabel('选择上传文件（最多 16 个）').setInputFiles({name,mimeType:'application/octet-stream',buffer:bytes});
+ await uploadPage.getByLabel('选择上传文件').setInputFiles({name,mimeType:'application/octet-stream',buffer:bytes});
  await uploadPage.getByRole('button',{name:'确认上传',exact:true}).click();
  await page.locator('.sidebar').getByRole('menuitem',{name:'上传历史',exact:true}).click();
  await expect(page.getByRole('heading',{name:'上传历史',exact:true})).toBeVisible();
@@ -93,7 +93,13 @@ test('controlled lost create and complete responses reconcile without replay or 
   const name=`unknown-${operation}.txt`,bytes=Buffer.from('bounded-content');await enqueue(page,name,bytes);
   await expect.poll(() => page.evaluate(() => window.lastDropped)).toBe(operation);
   await expect(notice(page, '操作结果未知')).toContainText('操作结果未知');await expect(row(page,name)).toBeVisible();expect(count).toBe(1);
-  if(operation==='create') await rowAction(page,row(page,name),'继续上传');
+  if(operation==='create') {
+   // The aggregate warning can overlap the first row while the outcome notice is open.
+   const outcome=page.locator('.anof-notification').filter({hasText:/^操作结果未知。/});
+   await outcome.locator('.el-notification__closeBtn').click();
+   await expect(outcome).toBeHidden();
+   await rowAction(page,row(page,name),'继续上传');
+  }
   await completed(page);expect(count).toBe(1);page.off('request',listener);
  }
  const uploads=(await api(page,'/api/v1/uploads?limit=100')).body.items;expect(uploads.length).toBe(2);expect(uploads.every(u=>u.state==='COMPLETED')).toBe(true);
@@ -105,10 +111,12 @@ test('READY conflict needs explicit target decision; deleted result stays histor
  await enqueue(page,'conflict.txt',Buffer.from('second'));
  await expect(rows(page).filter({hasText:'conflict.txt'}).filter({hasText:'已暂停'})).toBeVisible();
  const ready=row(page,'conflict.txt').filter({hasText:'已暂停'});
- await ready.getByRole('button',{name:'修改完成目标'}).click();await panel(page).getByLabel('名称',{exact:true}).fill('resolved.txt');await panel(page).getByRole('button',{name:'目标：我的空间',exact:true}).click();await expect(panel(page).getByRole('navigation',{name:'当前目标路径'})).toBeVisible();await panel(page).getByRole('button',{name:'使用所选目录再次完成'}).click();lastName.set(page,'resolved.txt');
+ await ready.getByRole('button',{name:'修改完成目标'}).click();await panel(page).getByLabel('名称',{exact:true}).fill('resolved.txt');await panel(page).getByRole('button',{name:'目标：个人空间',exact:true}).click();await expect(panel(page).getByRole('navigation',{name:'当前目标路径'})).toBeVisible();await panel(page).getByRole('button',{name:'使用所选目录再次完成'}).click();lastName.set(page,'resolved.txt');
  await completed(page);
  const href=await uploadHref(page);const node=href.slice(0,-8);
  const n=await api(page,node);const trash=await api(page,node,'DELETE',undefined,n.etag);expect(trash.status).toBe(200);
+ await row(page,'resolved.txt').getByRole('button',{name:'下载'}).click();
+ await expect(page.locator('.el-notification').filter({hasText:'请检查回收站'})).toBeVisible();
  const detail=await api(page,`/api/v1/trash/${trash.body.id}`);expect((await api(page,`/api/v1/trash/${trash.body.id}`,'DELETE',undefined,detail.etag)).status).toBe(204);
  await reloadHistory(page);await expect(row(page,'resolved.txt').getByRole('button',{name:'下载'})).toBeDisabled();expect((await api(page,'/api/v1/uploads?limit=100')).body.items.find(u=>u.name==='resolved.txt').result_deleted_at).toBeTruthy();
  const upload=await api(page,'/api/v1/uploads','POST',{client_upload_id:crypto.randomUUID(),space_id:space.id,parent_id:space.root_node_id,name:'bad-checksum.txt',length:'3',sha256:'0'.repeat(64)});expect(upload.status).toBe(201);
@@ -152,7 +160,7 @@ test('IndexedDB failed insert and capacity block create; corruption is rejected 
  await enqueue(page,'persist.txt',Buffer.from('abc'));await expect(notice(page, '存储')).toContainText('存储');expect(creates).toBe(0);
  await page.evaluate(()=>{IDBObjectStore.prototype.put=window.originalPut;});await expect(page.locator('.upload-panel')).toHaveCount(0);await publish(page,'persist.txt',Buffer.from('abc'));expect(creates).toBe(1);
  const [saved]=await localRows(page);
- await page.evaluate(saved=>new Promise((resolve,reject)=>{const open=indexedDB.open('anof-transfers',1);open.onsuccess=()=>{const db=open.result;const tx=db.transaction('records','readwrite');for(let i=0;i<63;i++)tx.objectStore('records').put({...saved,client_upload_id:crypto.randomUUID(),upload_id:null,state:'UNCERTAIN'});tx.oncomplete=()=>{db.close();resolve();};tx.onerror=()=>reject(Error('fixture capacity'));};}),saved);
+ await page.evaluate(saved=>new Promise((resolve,reject)=>{const open=indexedDB.open('anof-transfers',1);open.onsuccess=()=>{const db=open.result;const tx=db.transaction('records','readwrite');tx.objectStore('records').put({...saved,state:'UNCERTAIN'});for(let i=0;i<63;i++)tx.objectStore('records').put({...saved,client_upload_id:crypto.randomUUID(),upload_id:null,state:'UNCERTAIN'});tx.oncomplete=()=>{db.close();resolve();};tx.onerror=()=>reject(Error('fixture capacity'));};}),saved);
  await enqueue(page,'full.txt',Buffer.from('abc'));await expect(notice(page, '记录已满')).toContainText('记录已满');expect(creates).toBe(1);expect((await localRows(page)).length).toBe(64);
  await page.evaluate(saved=>new Promise(resolve=>{const open=indexedDB.open('anof-transfers',1);open.onsuccess=()=>{const db=open.result;const tx=db.transaction('records','readwrite');tx.objectStore('records').put({...saved,record_version:2});tx.oncomplete=()=>{db.close();resolve();};};}),saved);
  await closeDialogs(page);await page.reload();await expect(panel(page)).toBeVisible();await expect(notice(page, '本地恢复记录不可用或损坏；不会清空或创建替代上传。')).toBeVisible();expect((await localRows(page)).length).toBe(64);
@@ -178,7 +186,7 @@ test('unknown server cancel reconciles without replay and local deletion cannot 
  await login(page,site.origin);await open(page);await target(page);
  await enqueue(page,'cancel.txt',Buffer.from('cancel'));await expect(notice(page, '操作结果未知')).toContainText('操作结果未知');
  let deletes=0;page.on('request',r=>{if(r.method()==='DELETE')deletes++;});
- await rowAction(page,row(page,'cancel.txt'),'取消上传');await page.getByRole('button',{name:'确认取消上传',exact:true}).click();
+ await rowAction(page,row(page,'cancel.txt'),'取消上传');await page.getByRole('dialog',{name:'取消上传',exact:true}).getByRole('button',{name:'确认',exact:true}).click();
  await expect(row(page,'cancel.txt')).toContainText('已取消');expect(deletes).toBe(1);
  await page.getByRole('button',{name:'移除：cancel.txt'}).click();await expect(page.locator('.upload-panel')).toHaveCount(0);expect(deletes).toBe(1);
  await closeDialogs(page);await page.getByRole('menuitem',{name:'刷新页面'}).click();await expect(panel(page).locator('.el-table__body-wrapper tr').filter({hasText:'cancel.txt'})).toBeVisible();
@@ -206,11 +214,18 @@ test('native download refuses another private identity and revoked Cookie; disab
 test('IndexedDB capacity admission is atomic across two real tabs',async({page,context,site})=>{
  await login(page,site.origin);await open(page);await target(page);await publish(page,'seed.txt',Buffer.from('seed'));
  const [saved]=await localRows(page);
- await page.evaluate(saved=>new Promise(resolve=>{const open=indexedDB.open('anof-transfers',1);open.onsuccess=()=>{const db=open.result;const tx=db.transaction('records','readwrite');for(let i=0;i<62;i++)tx.objectStore('records').put({...saved,client_upload_id:crypto.randomUUID(),upload_id:null,state:'UNCERTAIN'});tx.oncomplete=()=>{db.close();resolve();};};}),saved);
+ await page.evaluate(saved=>new Promise(resolve=>{const open=indexedDB.open('anof-transfers',1);open.onsuccess=()=>{const db=open.result;const tx=db.transaction('records','readwrite');for(let i=0;i<63;i++)tx.objectStore('records').put({...saved,client_upload_id:crypto.randomUUID(),upload_id:null,state:'UNCERTAIN'});tx.oncomplete=()=>{db.close();resolve();};};}),saved);
  const other=await context.newPage();await other.goto(site.origin+'/#/transfers');await target(other);
+ let release;
+ const gate=new Promise(resolve=>release=resolve);
+ await context.route('**/api/v1/uploads/*',async route=>{
+  if(route.request().method()==='PATCH')await gate;
+  await route.continue();
+ });
  await enqueue(page,'race-a.txt',Buffer.from('a'));await enqueue(other,'race-b.txt',Buffer.from('b'));
 
  await expect.poll(async()=>[await page.locator('.anof-notification').allTextContents().then(messages => messages.join(' ')),await other.locator('.anof-notification').allTextContents().then(messages => messages.join(' '))].filter(s=>s.includes('记录已满')).length).toBe(1);
+ release();
  await expect.poll(async()=>(await api(page,'/api/v1/uploads?limit=100')).body.items.filter(u=>u.state==='COMPLETED').length).toBe(2);
  expect((await localRows(page)).length).toBe(64);
 });
@@ -275,7 +290,7 @@ test('upload panel survives SPA navigation and collapse; close hides only, logou
   };
  });
  await login(page,site.origin);await allowance(page);await open(page);await target(page);
- await panel(page).getByLabel('选择上传文件（最多 16 个）').setInputFiles([
+ await panel(page).getByLabel('选择上传文件').setInputFiles([
   {name:'navigation-a.bin',mimeType:'application/octet-stream',buffer:Buffer.alloc(1024,1)},
   {name:'navigation-b.bin',mimeType:'application/octet-stream',buffer:Buffer.alloc(512,2)},
  ]);
@@ -311,7 +326,7 @@ test('panel pause and explicit cancellation preserve server responsibility and r
  const floating=page.getByRole('complementary',{name:'上传悬浮面板'});let deletes=0;
  page.on('request',r=>{if(r.method()==='DELETE'&&r.url().includes('/uploads/'))deletes++;});
  await floating.getByRole('button',{name:'移除：panel-cancel.txt',exact:true}).click();await page.getByRole('button',{name:'取消',exact:true}).click();expect(deletes).toBe(0);
- await floating.getByRole('button',{name:'移除：panel-cancel.txt',exact:true}).click();await page.getByRole('button',{name:'确认取消上传'}).click();
+ await floating.getByRole('button',{name:'移除：panel-cancel.txt',exact:true}).click();await page.getByRole('dialog',{name:'取消上传',exact:true}).getByRole('button',{name:'确认',exact:true}).click();
  await expect(floating.getByText('panel-cancel.txt',{exact:true})).toHaveCount(0);await expect.poll(()=>deletes).toBe(1);expect(deletes).toBe(1);
  expect((await api(page,'/api/v1/uploads?limit=100')).body.items).toEqual([]);const cancelled=(await localRows(page))[0];expect((await api(page,`/api/v1/uploads/${cancelled.upload_id}`)).body.state).toBe('CANCELLED');
  await page.evaluate(()=>{window.Worker=class{postMessage(){} terminate(){}};});await open(page);await target(page);await enqueue(page,'queued-only.txt',Buffer.from('queued'));
@@ -328,7 +343,7 @@ test('self deletion releases a retained upload and revokes two independent membe
  await login(first,site.origin,'self_delete',password);
  await login(second,site.origin,'self_delete',password);
  // Registration and two logins use this member's authentication burst. One token refills in 12 seconds.
- const nextVerification = Date.now() + 12_100;
+ const nextVerification = performance.now() + 13_000;
  await first.route('**/api/v1/uploads/*',async route=>{
    if(route.request().method()==='PATCH') await route.abort('failed'); else await route.continue();
  });
@@ -341,7 +356,7 @@ test('self deletion releases a retained upload and revokes two independent membe
  await first.getByRole('button',{name:'永久注销账户',exact:true}).click();
  const confirm=first.getByRole('dialog',{name:'永久注销账户'});
  await confirm.getByLabel('当前密码',{exact:true}).fill(password);
- await new Promise(resolve => setTimeout(resolve, Math.max(0, nextVerification - Date.now())));
+ await new Promise(resolve => setTimeout(resolve, Math.max(0, nextVerification - performance.now())));
  await confirm.getByRole('button',{name:'确认注销'}).click();
  try { await expect(first).toHaveURL(site.origin+'/#/login'); }
  catch(error) {
@@ -354,4 +369,26 @@ test('self deletion releases a retained upload and revokes two independent membe
  await expect(second.getByRole('heading',{name:'登录',exact:true})).toBeVisible();
  expect((await api(page,'/api/v1/admin/user-deletions')).body.items.some(t=>t.user_id===member.id)).toBe(true);
  expect(writes).toEqual(['/api/v1/users/me/deletion']);
+});
+
+test('instance budget rejects only the second file despite available private quota', async ({page,site}) => {
+    await login(page,site.origin);
+    await allowance(page);
+    const path = '/api/v1/admin/storage';
+    const storage = await api(page,path);
+    expect((await api(page,path,'PUT',{content_budget_bytes:'5'},storage.etag)).status).toBe(200);
+    await open(page);
+    await target(page);
+    const rejected = page.waitForResponse(r => r.url().endsWith('/uploads') && r.status()===409);
+    await page.getByLabel('选择上传文件').setInputFiles(['first.txt','second.txt'].map(name => ({
+        name,mimeType:'text/plain',buffer:Buffer.from('abc')
+    })));
+    await page.getByRole('button',{name:'确认上传',exact:true}).click();
+    expect(await (await rejected).text()).toContain('STORAGE_BUDGET_EXCEEDED');
+    await expect(page.locator('.el-notification').filter({hasText:'second.txt'})).toContainText('实例存储预算不足');
+    await expect(page.locator('.upload-panel li')).toHaveCount(1);
+    await expect(page.locator('.upload-panel li')).toContainText('first.txt');
+    await page.locator('.sidebar').getByRole('menuitem',{name:'上传历史',exact:true}).click();
+    await completed(page,'first.txt');
+    await expect(rows(page)).toHaveCount(1);
 });

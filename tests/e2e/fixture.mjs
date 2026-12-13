@@ -7,10 +7,12 @@ import { resolve, join } from 'node:path';
 export const adminPassword = 'fixture-admin-password-only';
 export const test = base.extend({
   transferDownloads: [false, { option: true }],
+  uploadRate: [0, { option: true }],
+  admissionLimit: ['default', { option: true }],
   safeErrors: [async ({}, use, info) => {
     try { await use(); } finally { sanitizeErrors(info); }
   }, { auto: true }],
-  site: async ({ browserName, transferDownloads }, use) => {
+  site: async ({ browserName, transferDownloads, admissionLimit, uploadRate }, use) => {
     const executable = (key) => {
       const path = process.env[key];
       if (!path || !path.startsWith('/')) throw Error(`Explicit executable required: ${key}`);
@@ -19,7 +21,7 @@ export const test = base.extend({
     const certutil = executable('ANOF_TEST_CERTUTIL');
     const child = spawn('/usr/bin/python3', [resolve('tests/e2e/server.py'),
       '--anof', executable('ANOF_TEST_ANOF'), '--nginx', executable('ANOF_TEST_NGINX'),
-      '--openssl', executable('ANOF_TEST_OPENSSL'), '--dist', resolve('dist')], { stdio: ['pipe', 'pipe', 'pipe'] });
+      '--openssl', executable('ANOF_TEST_OPENSSL'), '--dist', resolve('dist'), '--admission-limit', admissionLimit, '--upload-rate', String(uploadRate)], { stdio: ['pipe', 'pipe', 'pipe'] });
     let diagnostic = '';
     child.stderr.on('data', chunk => { diagnostic = (diagnostic + chunk).slice(-4096); });
     const ended = new Promise(resolve => child.on('exit', code => resolve(code)));

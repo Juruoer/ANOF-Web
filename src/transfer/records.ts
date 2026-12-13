@@ -1,6 +1,12 @@
 import {bound, record, terminal} from './protocol.ts';
 import type {Binding, RecordValue} from './protocol.ts';
 
+export class RecordsFull extends Error {
+    constructor() {
+        super('本地恢复记录已满，请清理不再需要的记录。');
+    }
+}
+
 export interface RecordStore {
     list(binding: Binding): Promise<RecordValue[]>;
 
@@ -116,7 +122,17 @@ export class Records implements RecordStore {
                         const r = record(change.put);
                         values = values.filter(v => !equal(v, r));
                         values.push(r);
-                        if (values.length > 64 || values.reduce((n, v) => n + new TextEncoder().encode(JSON.stringify(v)).length, 0) > 256 * 1024) throw Error('恢复记录已满，请明确清理本地记录后再创建。');
+                        const bytes = (v: RecordValue) => new TextEncoder().encode(JSON.stringify(v)).length;
+                        let total = values.reduce((n, v) => n + bytes(v), 0);
+                        const disposable = values.filter(v => v !== r && bound(v, r) && terminal(v.state))
+                            .sort((a, b) => a.updated_at.localeCompare(b.updated_at));
+                        while (values.length > 64 || total > 256 * 1024) {
+                            const old = disposable.shift();
+                            if (!old) throw new RecordsFull();
+                            store.delete(key(old));
+                            values.splice(values.indexOf(old), 1);
+                            total -= bytes(old);
+                        }
                         store.put(r);
                     }
                 } catch (error) {

@@ -18,7 +18,7 @@ watch(error, message => { if (message) notify(message, 'error'); });
 onBeforeUnmount(cancel);
 
 const states = {PROCESSING: '处理中', BLOCKED: '受阻', COMPLETED: '已完成'};
-const phases = {TRANSFERS: '处理传输', PRIVATE_TREE: '清理私人空间', FINALIZE: '最后清理', DONE: '已完成'};
+const phases = {TRANSFERS: '处理传输', PRIVATE_TREE: '清理个人空间', FINALIZE: '最后清理', DONE: '已完成'};
 const reasons = {STORAGE_UNAVAILABLE: '存储暂不可用，服务端将重试', INTEGRITY_ERROR: '完整性错误，需管理员检查实例'};
 const options = computed<TableOptions<TaskRow>>(() => ({
     label: '正在注销的用户', rows: rows.value,

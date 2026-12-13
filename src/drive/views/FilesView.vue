@@ -5,7 +5,8 @@ import {ElButton} from 'element-plus';
 import DirectoryBreadcrumb from '../../components/drive/DirectoryBreadcrumb.vue';
 import DriveOperationDialog from '../../components/drive/DriveOperationDialog.vue';
 import DataTable from '../../components/DataTable.vue';
-import {computed} from 'vue';
+import {computed, watch} from 'vue';
+import {publicationRefresh} from '../publication.ts';
 import {downloadFile, requestDownload} from '../download.ts';
 import {cursorPagination, dateText, type TableOptions, type RowAction} from '../../components/table.ts';
 import {formatBytes} from '../../components/quantity.ts';
@@ -13,23 +14,51 @@ import {notify} from '../../components/notifications.ts';
 import {canEdit, type Node} from '../protocol.ts';
 import type {DrivePageContext} from '../page.ts';
 
-const {context} = defineProps<{ context: DrivePageContext; transfers: TransferStore }>();
+const {context, transfers, blocked} = defineProps<{ context: DrivePageContext; transfers: TransferStore; blocked: boolean }>();
 const {s, space, busy, operation, uploadTarget, confirm, upload, showOperation, afterCopy} = context;
 const store = s.value;
 
-function edit(node: Node, move = false, copy = false) {
+watch([() => transfers, () => blocked, () => s.value.viewVersion],
+    ([source, gated], _, cleanup) => {
+        const route = store.route;
+        if (gated || (route.kind !== 'directory' && route.kind !== 'search')) return;
+        const refresh = publicationRefresh(store, () => notify('上传后未能更新文件列表，请刷新页面。', 'warning'));
+        const unsubscribe = source.onPublished(refresh.published);
+        const stop = watch(busy, refresh.schedule);
+        cleanup(() => {
+            unsubscribe();
+            stop();
+            refresh.dispose();
+        });
+    }, {immediate: true, flush: 'sync'});
+
+function copyLabel(node: Node) {
+    return node.kind === 'directory' ? '复制目录' : '复制文件';
+}
+
+function copy(node: Node) {
     showOperation({
-        title: copy ? '复制文件' : move ? `移动：${node.name}` : `重命名：${node.name}`,
+        title: copyLabel(node),
         name: node.name,
-        label: move || copy ? '提交到所选目录' : '确认',
-        ...(move || copy ? {spaces: copy ? store.spaces : [space.value!]} : {}),
+        label: '复制到所选目录',
+        spaces: store.spaces,
         action: async (name, target) => {
             const origin = location.hash;
-            await store.mutate(() => copy ? store.api.copy(node, target!, name) : store.api.update(node, name, target ?? undefined),
-                [() => store.api.node(node.id)], copy ? '文件已复制。' : move ? '节点已移动。' : '名称已更新。',
-                target ? {kind: 'directory', space: target.space_id, node: target.id} : store.route);
-            if (copy) afterCopy(origin);
-        },
+            await store.copy(node, target!, name);
+            afterCopy(origin);
+        }
+    });
+}
+
+function edit(node: Node, move = false) {
+    showOperation({
+        title: move ? `移动：${node.name}` : `重命名：${node.name}`,
+        name: node.name,
+        label: move ? '移动到所选目录' : '确认',
+        ...(move ? {spaces: [space.value!]} : {}),
+        action: (name, target) => store.mutate(() => store.api.update(node, name, target ?? undefined),
+            [() => store.api.node(node.id)], move ? '节点已移动。' : '名称已更新。',
+            target ? {kind: 'directory', space: target.space_id, node: target.id} : store.route)
     });
 }
 
@@ -47,7 +76,8 @@ function nodeActions(node: Node): RowAction[] {
         label: '打开目录', run: () => {
             void s.value.go({kind: 'directory', space: node.space_id, node: node.id});
         }
-    }] : [{label: '下载', run: () => downloadFile(node.id)}, {label: '复制文件', run: () => edit(node, false, true)}];
+    }] : [{label: '下载', run: () => downloadFile(node.id)}];
+    if (node.parent_id) actions.push({label: copyLabel(node), run: () => copy(node)});
     if (s.value.route.kind === 'search' && node.parent_id)
         actions.push({
             label: '打开所在目录', run: () => {
@@ -100,9 +130,9 @@ const fileOptions = computed<TableOptions<Node>>(() => ({
             label: '移动所选项', run: nodes => {
                 showOperation({
                     title: '批量移动',
-                    message: `依次移动 ${nodes.length} 项，保留各自名称，各项独立生效。`,
+                    message: `移动 ${nodes.length} 项，保留各自名称，各项独立生效。`,
                     spaces: [space.value!],
-                    label: '确认批量移动',
+                    label: '移动到所选目录',
                     action: (_, target) => s.value.batchNodes(nodes, target!)
                 });
             }
@@ -151,6 +181,7 @@ function mkdir() {
                              @open="s.go({kind:'directory', space:$event.space_id, node:$event.id})"/>
         <div class="directory-buttons">
           <ElButton @click="upload(s.directory)">上传到当前目录</ElButton>
+          <ElButton v-if="s.directory.parent_id" @click="copy(s.directory)">复制当前目录</ElButton>
           <template v-if="space&&canEdit(s.directory,space,s.api.user)">
             <ElButton @click="edit(s.directory)">重命名当前目录</ElButton>
             <ElButton @click="edit(s.directory,true)">移动当前目录</ElButton>
