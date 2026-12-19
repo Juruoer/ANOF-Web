@@ -24,8 +24,8 @@ function validate(): string[] {
 
 function save() {
     return submit(validate, async data => {
-        await store.register(data.login, data.display_name, data.password, data.invite_token);
-        if (store.state.notice.startsWith('注册成功')) navigate('login');
+        const confirmed = await store.register(data.login, data.display_name, data.password, data.invite_token);
+        if (confirmed && location.hash === '#/register') navigate('login');
     });
 }
 </script>

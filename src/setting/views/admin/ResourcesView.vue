@@ -1,9 +1,12 @@
 <script lang="ts" setup>
-import {computed, ref} from 'vue';
+import {computed, ref, watch} from 'vue';
 import {ElButton} from 'element-plus';
 import type {ManagedQuota, Storage} from '../../protocol.ts';
 import {committedUsage} from '../../protocol.ts';
 import {formatBytes} from '../../../components/quantity.ts';
+import {rateText} from '../../policies.ts';
+import {notify} from '../../../components/notifications.ts';
+import {describeFailure} from '../../../api/errors.ts';
 import {dateText} from '../../../components/table.ts';
 
 import ResourcesDialog from '../../components/ResourcesDialog.vue';
@@ -12,6 +15,27 @@ import type {AdminPageContext} from '../../page.ts';
 
 const props = defineProps<{ context: AdminPageContext; quota: ManagedQuota; storage: Storage }>();
 const budget = ref(false), rates = ref(false);
+const defaultRates = ref<[string, string][]>([]);
+watch(rates, async (editing, _, onCleanup) => {
+    if (editing) return;
+    const controller = new AbortController();
+    const {signal} = controller;
+    onCleanup(() => controller.abort());
+    defaultRates.value = [];
+    try {
+        const {effective} = await props.context.s.value.api.rates(null, signal);
+        if (signal.aborted) return;
+        defaultRates.value = [
+            ['用户默认上传速率', rateText(effective.upload_kib_s)],
+            ['用户默认下载速率', rateText(effective.download_kib_s)]
+        ];
+    } catch (error) {
+        if (signal.aborted) return;
+        defaultRates.value = [['用户默认速率', '暂不可用']];
+        notify(describeFailure(error), 'error');
+    }
+}, {immediate: true});
+
 async function saveBudget(values: string[]) {
     const store = props.context.s.value;
     await store.run(() => store.api.setStorage(props.storage, values[0]!), '内容预算已更新。');
@@ -45,7 +69,7 @@ const storageFacts = computed(() => {
     </template>
   </dl>
   <ElButton @click="context.editQuota('公共空间配额', quota)">修改配额</ElButton>
-  <h3 class="budget">实例存储预算</h3>
+  <h3 class="section-title">实例存储预算</h3>
   <dl>
     <template v-for="fact in storageFacts" :key="fact[0]">
       <dt>{{ fact[0] }}</dt>
@@ -53,7 +77,14 @@ const storageFacts = computed(() => {
     </template>
   </dl>
   <ElButton @click="budget=true">修改内容预算</ElButton>
-  <ElButton @click="rates=true">修改实例默认速率</ElButton>
+  <h3 class="section-title">传输管理</h3>
+  <dl v-if="defaultRates.length">
+    <template v-for="[label, value] in defaultRates" :key="label">
+      <dt>{{ label }}</dt>
+      <dd>{{ value }}</dd>
+    </template>
+  </dl>
+  <ElButton @click="rates=true">修改用户默认速率</ElButton>
   <ResourcesDialog v-if="rates" :api="context.s.value.api" @close="rates=false"/>
   <LimitsDialog v-if="budget" title="修改内容预算" :fields="[['内容预算（字节）',storage.content_budget_bytes]]"
                 :save="saveBudget" @close="budget=false"/>
@@ -72,7 +103,7 @@ dd {
   overflow-wrap: anywhere;
 }
 
-.budget {
+.section-title {
   margin-top: 20px;
 }
 </style>

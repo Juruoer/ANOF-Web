@@ -101,17 +101,16 @@ function inviteFixture(create = async () => ({ invite: invitation, token: secret
   const api = { invites: async () => { reads++; return { items: [invitation], next_cursor: null }; }, createInvite: create };
   return { store: new AdminStore(api), reads: () => reads };
 }
-test('new invitation secret is private, consumed once, and cleared by refresh', async () => {
+test('new invitation secret is private and cleared by refresh', async () => {
   const { store } = inviteFixture(); await store.go({ kind: 'invites' }); await store.createInvite(2, 86400);
-  assert.equal(store.hasSecret, true); assert.equal(JSON.stringify(store).includes(secret), false);
-  assert.equal(store.takeSecret(), secret); assert.equal(store.takeSecret(), '');
-  await store.refresh(); assert.equal(store.secretId, null); assert.equal(store.hasSecret, false); store.destroy();
+  assert.equal(store.secret, secret); assert.equal(JSON.stringify(store).includes(secret), false);
+  await store.refresh(); assert.equal(store.secret, ''); store.destroy();
 });
 test('secret expires after two minutes even without navigation', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { store } = inviteFixture(); await store.go({ kind: 'invites' }); await store.createInvite(2, 86400);
-  assert.equal(store.hasSecret, true); t.mock.timers.tick(120001);
-  assert.equal(store.hasSecret, false); assert.equal(store.secretId, null); store.destroy();
+  assert.equal(store.secret, secret); t.mock.timers.tick(120001);
+  assert.equal(store.secret, ''); store.destroy();
 });
 test('late secret delivery after hiding or identity destruction is discarded', async () => {
   for (const destroy of [false, true]) {
@@ -120,13 +119,13 @@ test('late secret delivery after hiding or identity destruction is discarded', a
     await store.go({ kind: 'invites' }); const pending = store.createInvite(2, 86400);
     if (destroy) store.destroy(); else store.clearSecret();
     release({ invite: invitation, token: secret }); await pending;
-    assert.equal(store.hasSecret, false); assert.equal(store.takeSecret(), ''); store.destroy();
+    assert.equal(store.secret, ''); store.destroy();
   }
 });
 test('unknown invitation creation queries metadata and never recreates or invents a secret', async () => {
   let writes = 0; const { store, reads } = inviteFixture(async () => { writes++; throw new ApiError('unknown'); });
   await store.go({ kind: 'invites' }); await store.createInvite(2, 86400);
-  assert.equal(writes, 1); assert.equal(reads(), 2); assert.equal(store.hasSecret, false); assert.match(store.notice, /无法再次取回秘密/); store.destroy();
+  assert.equal(writes, 1); assert.equal(reads(), 2); assert.equal(store.secret, ''); assert.match(store.notice, /操作结果未知/); store.destroy();
 });
 test('412 refreshes user detail and never automatically resubmits the new version', async () => {
   let reads = 0, writes = 0;
@@ -138,7 +137,7 @@ test('412 refreshes user detail and never automatically resubmits the new versio
 test('unknown storage update stays unknown after reading back the desired value', async () => {
   let reads = 0, writes = 0; const value = storage(record, headers(storageTag), INSTANCE);
   const api = { publicSpace: async () => SPACE, quota: async () => managed, storage: async () => { reads++; return value; } }; const store = new AdminStore(api);
-  await store.go({ kind: 'space' });
+  await store.go({ kind: 'resources' });
   await store.run(async () => { writes++; throw new ApiError('unknown'); }, 'success');
   assert.equal(reads, 2); assert.equal(writes, 1); assert.match(store.notice, /结果未知/); store.destroy();
 });
@@ -191,4 +190,162 @@ test('batch revocation reconciles unknown invites against one page and preserves
     assert.match(store.notice, /结果未知。当前页未查到该邀请/);
     assert.match(store.notice, /结果未知。当前邀请尚未撤销/);
     assert.match(store.notice, /跳过：已撤销/);
+});
+
+test('invite reveal accepts used and revoked records but checks the requested ID and token', async () => {
+  let reply;
+  const api = new AdminApi(new ApiClient('https://localhost', async (path, init) => {
+    assert.equal(path, '/api/v1/admin/invites/' + OTHER + '/reveal');
+    assert.equal(init.method, 'POST');
+    assert.equal(init.headers.has('If-Match'), false);
+    assert.equal(init.body, '{}');
+    return json(reply);
+  }), administrator);
+  for (const state of [{used_count: 1}, {used_count: 2}, {revoked_at: invitation.expires_at}]) {
+    reply = {invite: {...invitation, ...state}, token: secret};
+    assert.deepEqual(await api.revealInvite(OTHER), reply);
+    assert.throws(() => createdInvite(reply));
+  }
+  for (const invalid of [{invite: {...invitation, id: SPACE}, token: secret}, {invite: invitation, token: 'invalid'}]) {
+    reply = invalid;
+    await assert.rejects(api.revealInvite(OTHER), e => e.kind === 'unknown');
+  }
+});
+
+test('invite history deletion checks the ID and timestamp and never revokes an active invitation', async () => {
+  const receipt = {id: OTHER, hidden_at: invitation.expires_at};
+  let reply = () => json(receipt);
+  const calls = [];
+  const api = new AdminApi(new ApiClient('https://localhost', async (path, init) => {
+    calls.push([path, init.method, init.headers.has('If-Match'), JSON.parse(init.body)]);
+    return reply();
+  }), administrator);
+  assert.deepEqual(await api.hideInvite(OTHER), receipt);
+  reply = () => fault(409, 'INVITE_STILL_VALID');
+  await assert.rejects(api.hideInvite(OTHER), e => e.kind === 'rejected' && e.code === 'INVITE_STILL_VALID');
+  for (const invalid of [{...receipt, id: SPACE}, {...receipt, hidden_at: null}, {...receipt, token: secret}]) {
+    reply = () => json(invalid);
+    await assert.rejects(api.hideInvite(OTHER), e => e.kind === 'unknown');
+  }
+  assert.deepEqual(calls, Array(5).fill(['/api/v1/admin/invites/' + OTHER + '/history', 'PUT', false, {hidden: true}]));
+});
+
+test('batch invite deletion enforces target order, count and endpoint-specific rejection codes', async () => {
+  const ids = [OTHER, SPACE, ID, INSTANCE];
+  const results = [
+    {id: OTHER, outcome: 'SUCCEEDED'},
+    {id: SPACE, outcome: 'REJECTED', code: 'INVITE_STILL_VALID'},
+    {id: ID, outcome: 'UNKNOWN', code: 'COMMIT_OUTCOME_UNKNOWN'},
+    {id: INSTANCE, outcome: 'NOT_EXECUTED', code: 'COMMIT_OUTCOME_UNKNOWN'},
+  ];
+  let items = results;
+  const api = new AdminApi(new ApiClient('https://localhost', async (path, init) => {
+    assert.equal(path, '/api/v1/admin/invites/batch/hide');
+    assert.equal(init.method, 'POST');
+    assert.equal(init.headers.has('If-Match'), false);
+    assert.deepEqual(JSON.parse(init.body), {items: ids.map(invite_id => ({invite_id}))});
+    return json({items});
+  }), administrator);
+  assert.deepEqual(await api.hideInvites(ids), results);
+  for (const invalid of [[], [ID, ID], Array(101).fill(ID)]) {
+    assert.throws(() => api.hideInvites(invalid), e => e.kind === 'local');
+  }
+  for (items of [results.slice(1), results.toReversed(), results.with(1, {...results[1], code: 'NAME_CONFLICT'})]) {
+    await assert.rejects(api.hideInvites(ids), e => e.kind === 'unknown');
+  }
+});
+
+test('revealing updates metadata and a late response cannot reopen or replace a new dialog', async () => {
+  const {store} = inviteFixture();
+  await store.go({kind: 'invites'});
+  let resolve;
+  store.api.revealInvite = () => new Promise(done => { resolve = done; });
+  const pending = store.revealInvite(OTHER);
+  store.clearSecret();
+  store.api.revealInvite = async () => ({invite: {...invitation, used_count: 2}, token: secret});
+  await store.revealInvite(OTHER);
+  const epoch = store.secretEpoch;
+  resolve({invite: invitation, token: 'obsolete'});
+  await pending;
+  assert.equal(store.secret, secret);
+  assert.equal(store.secretEpoch, epoch);
+  assert.equal(store.invites[0].used_count, 2);
+  assert.equal(JSON.stringify(store).includes(secret), false);
+  store.destroy();
+  assert.equal(store.secret, '');
+});
+
+test('a missing invitation refreshes from page one without exposing a token', async () => {
+  const {store, reads} = inviteFixture();
+  await store.go({kind: 'invites'});
+  store.api.revealInvite = async () => { throw new ApiError('rejected', 404, 'NOT_FOUND'); };
+  await store.revealInvite(OTHER);
+  assert.equal(reads(), 2);
+  assert.equal(store.secret, '');
+  assert.equal(store.revealing, false);
+  store.destroy();
+});
+
+test('batch deletion refreshes sorted first page and retries only unknown IDs on explicit request', async () => {
+  const rows = [OTHER, SPACE, ID, INSTANCE].map(id => ({...invitation, id}));
+  const writes = [], reads = [];
+  const store = new AdminStore({
+    invites: async (cursor, signal, sort) => {
+      reads.push([cursor, sort]);
+      return {items: writes.length ? [] : rows, next_cursor: 'next', as_of: profile.updated_at};
+    },
+    hideInvites: async ids => {
+      writes.push(ids);
+      return [
+        {id:OTHER, outcome:'SUCCEEDED'}, {id:SPACE, outcome:'REJECTED', code:'INVITE_STILL_VALID'},
+        {id:ID, outcome:'UNKNOWN', code:'COMMIT_OUTCOME_UNKNOWN'},
+        {id:INSTANCE, outcome:'NOT_EXECUTED', code:'COMMIT_OUTCOME_UNKNOWN'}
+      ];
+    },
+    hideInvite: async id => { writes.push(id); return {id, hidden_at: invitation.expires_at}; }
+  });
+  await store.go({kind:'invites'});
+  await store.setSort({by:'status', order:'asc'});
+  await store.nextPage();
+  await store.deleteSelected(rows);
+  assert.deepEqual(reads.at(-1), [undefined, {by:'status', order:'asc'}]);
+  assert.equal(store.previous.length, 0);
+  assert.match(store.notice, /已删除 1 项，拒绝 1 项，结果未知 1 项，未执行 1 项/);
+  assert.match(store.notice, /邀请仍有效/);
+  assert.deepEqual(writes, [[OTHER,SPACE,ID,INSTANCE]]);
+  assert.deepEqual(store.pendingDeletes, [ID]);
+  assert.throws(() => store.retryDeletes([SPACE]));
+  await store.retryDeletes([ID]);
+  assert.deepEqual(writes, [[OTHER,SPACE,ID,INSTANCE],ID]);
+  assert.deepEqual(store.pendingDeletes, []);
+  store.destroy();
+});
+
+test('a batch invitation deletion deadline refreshes the list without replaying the write', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const rows = [OTHER, SPACE].map(id => ({...invitation, id}));
+  let writes = 0, reads = 0;
+  const client = new ApiClient('https://localhost', async (_, init) => {
+    writes++;
+    return new Promise((_, reject) => {
+      init.signal.addEventListener('abort', () => reject(init.signal.reason), {once:true});
+    });
+  });
+  const api = new AdminApi(client, administrator);
+  api.invites = async () => {
+    reads++;
+    return {items: rows, next_cursor: null, as_of: profile.updated_at};
+  };
+  const store = new AdminStore(api);
+  await store.go({kind:'invites'});
+  const work = store.deleteSelected(rows);
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(15000);
+  await work;
+  t.mock.timers.tick(60000);
+  assert.equal(writes, 1);
+  assert.equal(reads, 2);
+  assert.deepEqual(store.pendingDeletes, [OTHER, SPACE]);
+  assert.match(store.notice, /删除结果未知/);
+  store.destroy();
 });

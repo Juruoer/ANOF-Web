@@ -3,9 +3,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ApiClient } from '../../src/api/client.ts';
 import { TransferApi, PATCH_TIMEOUT } from '../../src/transfer/api.ts';
+import { UploadChunks } from '../../src/transfer/chunks.ts';
 import { TransferStore } from '../../src/transfer/store.ts';
 import { upload, record, head, matchHead, bindUpload, BLOCK, offsetNumber, now } from '../../src/transfer/protocol.ts';
 import { retained } from '../../src/transfer/records.ts';
+import { FileDigests } from '../../src/transfer/verification.ts';
 import { hashFile } from '../../src/transfer/hash.ts';
 import { withRecordLock } from '../../src/transfer/locks.ts';
 import { profile, INSTANCE, ID, json, me } from './support.mjs';
@@ -48,7 +50,7 @@ test('records reject extra credential fields, corrupt quantities and unsupported
  const old={...rec,created_at:'2020-01-01T00:00:00.000000Z',updated_at:'2020-01-01T00:00:00.000000Z'};
  assert.equal(retained([{...old,state:'COMPLETED'},{...old,state:'UNCERTAIN'}]).length,1);
 });
-test('queue accepts more than sixteen files, files are not hashed eagerly, and slices stay at one MiB',async()=>{
+test('queue accepts more than sixteen files, files are not hashed eagerly, and the first slice starts at one MiB',async()=>{
  const f=fixture();let hashes=0;const store=new TransferStore(f.api,f.records,async()=>{hashes++;return SHA;},async(_r,a)=>a());
  const files=Array.from({length:16},()=>new File(['abc'],'test.txt'));store.enqueue(files,{space_id:ID,id:ID});assert.equal(hashes,0);
  store.enqueue([files[0]],{space_id:ID,id:ID});assert.equal(store.queue.length,17);store.clearQueue();
@@ -65,23 +67,23 @@ test('initial persistence failure prevents create and later failure prevents mor
 });
 test('unknown creation reconciles by key without replay or replacement; absent match stops resume',async()=>{
  const f=fixture({create:async()=>{f.calls.push('create');throw Error('lost');}});f.store.enqueue([new File(['abc'],'test.txt')],{space_id:ID,id:ID});await f.store.start();assert.equal(f.calls.filter(c=>c==='create').length,1);assert.equal(f.store.queue.length,0);
- const g=fixture({list:async()=>({items:[],next_cursor:null})});await g.store.resume({...rec,upload_id:null},new File(['abc'],'test.txt'));assert.match(g.store.notice,/未找到/);assert.equal(g.calls.length,0);
+ const g=fixture({list:async()=>({items:[],next_cursor:null})});await assert.rejects(g.store.resume({...rec,upload_id:null},new File(['abc'],'test.txt')),/未找到/);assert.equal(g.calls.length,0);
 });
 test('resume rejects wrong source before server writes and uses authoritative offset, not saved hint',async()=>{
- const f=fixture();await f.store.resume(rec,new File(['longer'],'test.txt'));assert.equal(f.calls.length,0);
- f.set({...base,offset:'2'});await f.store.resume(rec,new File(['abc'],'test.txt'));assert.deepEqual(f.calls.filter(c=>c.startsWith('patch')),['patch:2:1']);
- const g=fixture();const bad=new TransferStore(g.api,g.records,async()=> 'b'.repeat(64),async(_r,a)=>a());await bad.resume(rec,new File(['abc'],'test.txt'));assert.equal(g.calls.length,0);assert.match(bad.notice,/摘要不同/);
+ const f=fixture();await assert.rejects(f.store.resume(rec,new File(['longer'],'test.txt')),/长度不同/);assert.equal(f.calls.length,0);
+ f.set({...base,offset:'2'});await f.store.resume(rec,new File(['abc'],'test.txt'));await f.store.start();assert.deepEqual(f.calls.filter(c=>c.startsWith('patch')),['patch:2:1']);
+ const g=fixture();const bad=new TransferStore(g.api,g.records,async()=> 'b'.repeat(64),async(_r,a)=>a());await assert.rejects(bad.resume(rec,new File(['abc'],'test.txt')),/摘要不同/);assert.equal(g.calls.length,0);
 });
 test('uncertain PATCH and complete query state without replay; busy rejection cannot advance progress',async()=>{
  for(const operation of ['patch','complete']){
-  const f=fixture();f.api[operation]=async()=>{f.calls.push(operation);throw Error('lost');};await f.store.resume(rec,new File(['abc'],'test.txt'));
+  const f=fixture();f.api[operation]=async()=>{f.calls.push(operation);throw Error('lost');};await f.store.resume(rec,new File(['abc'],'test.txt'));await f.store.start();
   assert.equal(f.calls.filter(c=>c===operation).length,1);assert.ok(f.calls.includes('head'));assert.equal(f.store.busy,false);
  }
 });
 test('READY requires a decision; terminal/deleted results never restart publication',async()=>{
  for(const state of ['READY','FAILED','EXPIRED','COMPLETED']){
   const f=fixture();f.set({...base,offset:'3',state,last_error:state==='READY'?'NAME_CONFLICT':null,actual_sha256:SHA,result_node_id:state==='COMPLETED'?U:null,result_deleted_at:state==='COMPLETED'?time:null});
-  await f.store.resume(rec,new File(['abc'],'test.txt'));assert.equal(f.calls.includes('complete'),false);assert.equal(f.calls.some(c=>c.startsWith('patch')),false);
+  await f.store.resume(rec,new File(['abc'],'test.txt'));await f.store.start();assert.equal(f.calls.includes('complete'),false);assert.equal(f.calls.some(c=>c.startsWith('patch')),false);
   if(state==='COMPLETED')assert.match(f.store.phase,/历史结果已删除/);
  }
 });
@@ -113,16 +115,16 @@ test('Worker acknowledgements bound progress and cancellation terminates worker'
 });
 
 test('pending verification polling has a finite attempt budget and never repeats complete',async()=>{
- const f=fixture();f.set({...base,offset:'3',state:'VERIFYING'});await f.store.resume(rec,new File(['abc'],'test.txt'));
- assert.equal(f.calls.filter(c=>c==='get').length,21);assert.equal(f.calls.includes('complete'),false);assert.match(f.store.phase,/仍待服务器处理/);
+ const f=fixture();f.set({...base,offset:'3',state:'VERIFYING'});await f.store.resume(rec,new File(['abc'],'test.txt'));await f.store.start();
+ assert.equal(f.calls.filter(c=>c==='get').length,22);assert.equal(f.calls.includes('complete'),false);assert.match(f.store.phase,/仍待服务器处理/);
 });
 test('missing server record and changed identity stop recovery without new writes',async()=>{
- const f=fixture({get:async()=>{throw new Error('missing');}});await f.store.resume(rec,new File(['abc'],'test.txt'));assert.equal(f.calls.some(c=>c.startsWith('patch')||c==='create'||c==='complete'),false);
- const g=fixture();g.api.client.request=async()=>({...profile,id:U,instance_id:INSTANCE});await g.store.resume(rec,new File(['abc'],'test.txt'));assert.equal(g.calls.length,0);assert.match(g.store.notice,/身份已改变/);
+ const f=fixture({get:async()=>{throw new Error('missing');}});await assert.rejects(f.store.resume(rec,new File(['abc'],'test.txt')),/missing/);assert.equal(f.calls.some(c=>c.startsWith('patch')||c==='create'||c==='complete'),false);
+ const g=fixture();g.api.client.request=async()=>({...profile,id:U,instance_id:INSTANCE});await assert.rejects(g.store.resume(rec,new File(['abc'],'test.txt')),/身份已改变/);assert.equal(g.calls.length,0);
 });
 test('confirmed complete survives a later persistence failure without another publication',async()=>{
  const f=fixture();const save=f.records.put;f.records.put=async r=>{if(r.state==='COMPLETED')throw Error('controlled final persistence loss');return save(r);};
- await f.store.resume(rec,new File(['abc'],'test.txt'));assert.equal(f.calls.filter(c=>c==='complete').length,1);assert.equal(f.store.current.state,'COMPLETED');assert.equal(f.store.current.result_node_id,U);
+ await f.store.resume(rec,new File(['abc'],'test.txt'));await f.store.start();assert.equal(f.calls.filter(c=>c==='complete').length,1);assert.equal(f.store.current.state,'COMPLETED');assert.equal(f.store.current.result_node_id,U);
 });
 
 test('202 cannot claim a published result and complete cannot change immutable binding',async()=>{
@@ -134,7 +136,7 @@ test('202 cannot claim a published result and complete cannot change immutable b
 test('READY without an error is a publication transition, READY error pauses that task while other files are already admitted',async()=>{
  const f=fixture();f.set({...base,offset:'3',state:'READY',actual_sha256:SHA});let reads=0;
  const get=f.api.get;f.api.get=async()=>{if(++reads===2)f.set({...base,offset:'3',state:'COMPLETED',actual_sha256:SHA,result_node_id:U,terminal_at:time});return get();};
- await f.store.resume(rec,new File(['abc'],'test.txt'));assert.equal(reads,2);assert.equal(f.store.phase,'上传已确认');assert.equal(f.calls.includes('complete'),false);
+ await f.store.resume(rec,new File(['abc'],'test.txt'));await f.store.start();assert.equal(reads,2);assert.equal(f.store.phase,'上传已确认');assert.equal(f.calls.includes('complete'),false);
  const g=fixture();g.api.complete=async()=>({...base,offset:'3',state:'READY',actual_sha256:SHA,last_error:'NAME_CONFLICT'});
  g.store.enqueue([new File(['abc'],'test.txt'),new File(['abc'],'next.txt')],{space_id:ID,id:ID});await g.store.start();assert.equal(g.calls.filter(c=>c==='create').length,2);assert.equal(g.store.queue.length,2);assert.ok(g.store.queue.every(j=>j.paused));
 });
@@ -194,14 +196,14 @@ test('progress keeps bounded per-file confirmations after queue removal without 
  f.store.destroy();assert.equal(f.store.progress.length,0);assert.equal(f.store.queue.length,0);
 });
 
-test('same-page continuation rehashes retained File, reconciles offset and clears File at terminal',async()=>{
+test('same-page continuation reuses the digest of the retained File, reconciles offset and clears File at terminal',async()=>{
  const f=fixture();let saved;f.records.put=async r=>{saved=r;};f.records.list=async()=>saved?[saved]:[];
  let fail=true, hashes=0;f.store.hash=async()=>{hashes++;return SHA;};
  const patch=f.api.patch;f.api.patch=async(...args)=>{if(fail)throw new ApiError('unknown');return patch(...args);};
  f.store.enqueue([new File(['abc'],'test.txt')],{space_id:ID,id:ID});await f.store.start();
  assert.equal(f.store.retained(saved),true);assert.equal(f.calls.filter(c=>c==='create').length,1);
- fail=false;await f.store.continueRetained(saved);
- assert.equal(hashes,2);assert.equal(f.store.current.state,'COMPLETED');assert.equal(f.store.retained(saved),false);
+ fail=false;await f.store.continueRetained(saved);await f.store.start();
+ assert.equal(hashes,1);assert.equal(f.store.current.state,'COMPLETED');assert.equal(f.store.retained(saved),false);
  assert.equal(f.calls.filter(c=>c==='create').length,1);
 });
 
@@ -210,7 +212,7 @@ test('history hide reconciles unknown once and refuses cancellation racing compl
  f.api.hide=async()=>{hides++;f.set({...base,state:'CANCELLED',terminal_at:time,history_hidden_at:time});throw new ApiError('unknown');};
  await f.store.hideServer(U);assert.equal(hides,1);assert.match(f.store.notice,/已隐藏/);
  const g=fixture();g.api.cancel=async()=>g.set({...base,state:'COMPLETED',offset:'3',actual_sha256:SHA,result_node_id:U,terminal_at:time});
- g.api.hide=async()=>{hides++;};await g.store.hideServer(U,true);assert.equal(hides,1);assert.match(g.store.notice,/取消未确认/);
+ g.api.hide=async()=>{hides++;};await assert.rejects(g.store.hideServer(U,true),/取消未确认/);assert.equal(hides,1);
 });
 
 test('upload presentation fields are required and immutable creation target differs from last target',()=>{
@@ -281,12 +283,15 @@ test('failed priority verification never aborts the active upload',async()=>{
  const check=Promise.withResolvers();
  f.store.hash=async()=>check.promise;
  const b=f.store.queue.find(j=>j.name==='b');
+ const original=b.file;
+ b.file=new File(['xyz'],'b');
  const priority=f.store.prioritize(b);
  assert.equal(f.store.panelQueue[0],b);
  assert.equal(f.store.queue[0].name,'a');
  assert.equal(f.store.canPrioritize(b.progress),false);
  check.resolve('b'.repeat(64));
  await assert.rejects(priority,/验证失败/);
+ b.file=original;
  assert.equal(f.store.panelQueue[0].name,'a');
  assert.equal(f.store.canPrioritize(b.progress),true);
  release();await work;assert.equal(f.store.queue.length,0);
@@ -454,8 +459,9 @@ test('priority displaces the tail ahead of older waiters while later admission i
  const f=fixture({policy:async()=>({limit:2,rate:1})});
  const hashing=Promise.withResolvers(),finishHash=Promise.withResolvers();
  const gates=new Map(['a','b','c','d'].map(name=>[name,Promise.withResolvers()]));
- const patch=f.api.patch,starts=[];
+ const patch=f.api.patch,starts=[],hashed=[];
  f.store.hash=async file=>{
+  hashed.push(file.name);
   if(file.name==='e'){hashing.resolve();await finishHash.promise;}
   return SHA;
  };
@@ -481,6 +487,7 @@ test('priority displaces the tail ahead of older waiters while later admission i
  for(const gate of gates.values())gate.resolve();
  finishHash.resolve();
  await work;
+ assert.deepEqual(hashed,['a','b','c','d','e']);
  assert.equal(f.store.pending,false);
 });
 
@@ -509,4 +516,356 @@ test('restoring a second slot wakes a waiting upload while the first is still se
  await work;
  assert.equal(policyReads,2);
  assert.ok(beforeCompletion>2,'a policy increase must dispatch without finishing or pausing a');
+});
+
+test('resume hands off before PATCH completion, releases the record lock and survives page disposal', async () => {
+  const f = fixture(), entered = Promise.withResolvers(), release = Promise.withResolvers();
+  let locked = false, hashes = 0;
+  f.store.lock = async (_, action) => {
+    assert.equal(locked, false);
+    locked = true;
+    try { return await action(); } finally { locked = false; }
+  };
+  f.store.hash = async () => { hashes++; return SHA; };
+  const patch = f.api.patch;
+  f.api.patch = async (...args) => { entered.resolve(); await release.promise; return patch(...args); };
+  const view = new AbortController();
+  const result = await f.store.resume(rec, new File(['abc'], rec.name), {signal:view.signal});
+  assert.equal(result.state, 'OPEN');
+  view.abort();
+  await entered.promise;
+  assert.equal(f.store.queue.length, 1);
+  await assert.rejects(f.store.resume(rec, new File(['abc'], rec.name)), /已在上传队列/);
+  release.resolve();
+  await f.store.start();
+  assert.equal(hashes, 1);
+  assert.equal(f.calls.filter(c => c === 'complete').length, 1);
+});
+
+test('resume uses one ten-second deadline after hashing, ignores late responses and reuses only the same File', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const f = fixture(), file = new File(['abc'], rec.name);
+  const hashing = Promise.withResolvers(), checking = Promise.withResolvers(), late = Promise.withResolvers();
+  let hashes = 0, heads = 0;
+  f.store.hash = async () => { hashes++; await hashing.promise; return SHA; };
+  const get = f.api.get, head = f.api.head;
+  f.api.get = async () => { checking.resolve(); await new Promise(resolve => setTimeout(resolve, 6000)); return base; };
+  f.api.head = async () => { heads++; return late.promise; };
+  const pending = f.store.resume(rec, file);
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(60000);
+  hashing.resolve();
+  await checking.promise;
+  t.mock.timers.tick(6000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(heads, 1);
+  t.mock.timers.tick(4000);
+  await assert.rejects(pending, /服务器响应超时/);
+  assert.equal(f.rows.length, 0);
+  assert.equal(f.store.queue.length, 0);
+  f.api.get = get; f.api.head = head;
+  await f.store.resume(rec, file);
+  await f.store.start();
+  const saved = f.rows.length;
+  late.resolve(h(base));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.rows.length, saved);
+  assert.equal(hashes, 1);
+  assert.equal(f.calls.filter(c => c === 'complete').length, 1);
+});
+
+test('verification shares a pending digest and invalidates on file change, failed reads and release', async () => {
+  const cache = new FileDigests(), file = new File(['abc'],rec.name);
+  let calls = 0;
+  const signal = new AbortController().signal;
+  const read = (f, key = C) => cache.read(key, f, async () => { calls++; return SHA; }, signal, () => {});
+  await Promise.all([read(file), read(file)]);
+  assert.equal(calls, 1);
+  await read(new File(['xyz'], rec.name));
+  await read(file, U);
+  cache.forget(file);
+  await assert.rejects(cache.read(C, file, async () => {throw Error('read failed');}, signal, () => {}));
+  await read(file);
+  assert.equal(calls, 4);
+});
+
+test('leaving the page before admission cannot queue the file or accept a late reply', async () => {
+  const late = Promise.withResolvers(), entered = Promise.withResolvers();
+  const f = fixture({get: async () => { entered.resolve(); return late.promise; }});
+  const page = new AbortController(), file = new File(['abc'],rec.name);
+  const work = f.store.resume(rec, file, {signal:page.signal});
+  await entered.promise;
+  page.abort();
+  await assert.rejects(work, {name:'AbortError'});
+  late.resolve(base);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(f.rows, []);
+  assert.deepEqual(f.store.queue, []);
+});
+
+test('local record removal reports its own error regardless of the shared notification', async () => {
+  const f = fixture();
+  f.records.remove = async () => { f.store.notice = ''; throw Error('remove failed'); };
+  await assert.rejects(f.store.forget(rec), /remove failed/);
+  f.records.remove = async () => { f.store.notice = 'other upload'; };
+  await f.store.forget(rec);
+  assert.equal(f.store.notice, 'other upload');
+});
+
+test('ordinary reads and writes share fifteen seconds while PATCH keeps its separate deadline', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const client = new ApiClient(binding.origin, async (_, init) => new Promise((_, reject) =>
+    init.signal.addEventListener('abort', () => reject(init.signal.reason), {once:true})));
+  const api = new TransferApi(client, binding), signal = new AbortController().signal;
+  assert.equal(client.timeoutMs, 15000);
+  const read = api.get(U, signal), write = api.cancel(U, signal);
+  let finished = false;
+  const patch = api.patch(base, new Blob(['a']), signal).finally(() => { finished = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(15000);
+  await assert.rejects(read, {kind:'transport'});
+  await assert.rejects(write, {kind:'unknown'});
+  assert.equal(finished, false);
+  t.mock.timers.tick(PATCH_TIMEOUT - 15000);
+  await assert.rejects(patch, {kind:'unknown'});
+});
+
+test('worker inactivity resets on progress but total hashing time is bounded to six hours', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const original = globalThis.Worker;
+  let worker;
+  globalThis.Worker = class {
+    constructor() { worker = this; }
+    postMessage() {}
+    terminate() { this.stopped = true; }
+  };
+  try {
+    const signal = new AbortController().signal;
+    const idle = hashFile(new Blob(['a']), signal, () => {});
+    t.mock.timers.tick(30000);
+    await assert.rejects(idle);
+    assert.equal(worker.stopped, true);
+    const total = hashFile({size: BLOCK * 1000}, signal, () => {});
+    for (let n = 1; n < 864; n++) {
+      t.mock.timers.tick(25000);
+      worker.onmessage({data:{type:'progress', offset: n * BLOCK}});
+      assert.equal(worker.stopped, undefined);
+    }
+    t.mock.timers.tick(25000);
+    await assert.rejects(total);
+    assert.equal(worker.stopped, true);
+  } finally {
+    globalThis.Worker = original;
+  }
+});
+
+test('a new pause invalidates a pending continuation and a subsequent explicit resume reuses its digest', async () => {
+  const f = fixture();
+  let hashes = 0;
+  f.store.hash = async () => { hashes++; return SHA; };
+  const patch = f.api.patch, get = f.api.get;
+  f.api.patch = async () => { throw new ApiError('unknown'); };
+  f.store.enqueue([new File(['abc'],rec.name)], {space_id:ID,id:ID});
+  await f.store.start();
+  const job = f.store.queue[0], entered = Promise.withResolvers(), late = Promise.withResolvers();
+  f.api.get = async id => { entered.resolve(); await late.promise; return get(id); };
+  const work = f.store.continueJob(job);
+  await entered.promise;
+  f.store.pause();
+  await assert.rejects(work, {name:'AbortError'});
+  late.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(job.paused, true);
+  f.api.get = get; f.api.patch = patch;
+  await f.store.continueJob(job);
+  await f.store.start();
+  assert.equal(hashes, 1);
+  assert.equal(job.progress.state, '上传完成');
+});
+
+test('resume joins an occupied single-slot queue without waiting for the running file or starting a duplicate', async () => {
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const f = fixture(), patch = f.api.patch;
+  const runningId = '50000000-0000-4000-8000-000000000001';
+  const create = f.api.create;
+  f.api.create = async r => {
+    const u = {...await create(r), id:runningId};
+    f.set(u);
+    return u;
+  };
+  const get = f.api.get;
+  f.api.get = async id => id === U ? base : get(id);
+  const head = f.api.head;
+  f.api.head = async id => id === U ? h(base) : head(id);
+  f.api.patch = async (u, body, signal) => {
+    if (u.id === runningId) { entered.resolve(); await release.promise; }
+    return patch(u, body, signal);
+  };
+  f.store.enqueue([new File(['abc'],'running')],{space_id:ID,id:ID});
+  const work = f.store.start();
+  await entered.promise;
+  await f.store.resume(rec,new File(['abc'],rec.name));
+  assert.deepEqual(f.store.queue.map(j => j.name), ['running', rec.name]);
+  assert.equal(f.store.queue[1].progress.state, '等待上传');
+  release.resolve();
+  await work;
+  assert.equal(f.calls.filter(c => c === 'create').length, 1);
+  assert.equal(f.calls.filter(c => c === 'complete').length, 2);
+});
+
+test('adaptive chunks respect both fast thresholds, slow threshold and size bounds independently per file', t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const a = new UploadChunks(), b = new UploadChunks();
+  function step(chunks, ms, expected) {
+    assert.equal(chunks.begin(32 * BLOCK, 8 * BLOCK, Infinity), expected * BLOCK);
+    now += ms;
+    chunks.confirmed();
+  }
+  step(a, 1250, 1);
+  step(b, 3001, 1);
+  step(a, 1251, 1);
+  step(a, 1250, 1);
+  step(a, 1250, 1);
+  step(a, 1200, 2);
+  step(a, 1200, 2);
+  step(a, 800, 4);
+  step(a, 801, 4);
+  step(a, 800, 4);
+  step(a, 800, 4);
+  step(a, 20, 8);
+  step(a, 20, 8);
+  step(a, 3000, 8);
+  step(a, 3001, 8);
+  step(a, 3001, 4);
+  for (const size of [1/2, 1/4, 1/8, 1/16, 1/16]) step(b, 3001, size);
+  step(b, 1250, 1/16);
+  step(b, 1250, 1/16);
+  step(b, 1000, 1/8);
+});
+
+test('clipped blocks, interruptions and background events break the streak and invalidate in-flight samples', t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const chunks = new UploadChunks();
+  for (const [remaining, server, cap] of [[7, 8*BLOCK, Infinity], [8*BLOCK, 37, Infinity], [8*BLOCK, 8*BLOCK, 256]]) {
+    assert.equal(chunks.begin(8*BLOCK, 8*BLOCK, Infinity), BLOCK);
+    chunks.confirmed();
+    assert.equal(chunks.begin(remaining, server, cap), Math.min(remaining, server, cap));
+    chunks.confirmed();
+  }
+  assert.equal(chunks.begin(8*BLOCK, 8*BLOCK, Infinity), BLOCK);
+  chunks.confirmed();
+  chunks.begin(8*BLOCK, 8*BLOCK, Infinity);
+  chunks.interrupt();
+  now += 30000;
+  chunks.confirmed();
+  for (const expected of [BLOCK, BLOCK, 2*BLOCK]) {
+    assert.equal(chunks.begin(8*BLOCK, 8*BLOCK, Infinity), expected);
+    chunks.confirmed();
+  }
+});
+
+// Simulate file slices without allocating the entire payload. Actual bytes are exercised in Playwright.
+function sizedFile(size, name = 'adaptive.bin') {
+  return {size, name, slice: (from, to) => ({size: to - from})};
+}
+
+test('the sampler includes both local writes, skips preparation and resumes exactly at an unaligned offset', async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const f = fixture(), put = f.records.put, patch = f.api.patch;
+  const size = 6*BLOCK + 29;
+  f.set({...base, length:String(size), offset:'11'});
+  f.store.hash = async () => { now += 4000; return SHA; };
+  const sent = [];
+  f.records.put = async r => {
+    if ((r.state === 'UNCERTAIN' && sent.length === 2) || (r.state === 'OPEN' && sent.length === 3)) now += 1501;
+    return put(r);
+  };
+  f.api.patch = async (u,body) => {
+    sent.push([Number(u.offset),body.size]);
+    return patch(u,body);
+  };
+  await f.store.resume({...rec,size:String(size)}, sizedFile(size));
+  await f.store.start();
+  assert.deepEqual(sent, [[11,BLOCK],[11+BLOCK,BLOCK],[11+2*BLOCK,2*BLOCK],
+    [11+4*BLOCK,BLOCK],[11+5*BLOCK,BLOCK],[11+6*BLOCK,18]]);
+  assert.equal(f.calls.filter(c => c === 'complete').length, 1);
+});
+
+test('visibility changes discard a slow in-flight sample; hidden pages do not promote', async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const doc = new EventTarget();
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.defineProperty(globalThis, 'document', {value: doc, configurable: true});
+  try {
+    const f = fixture(), patch = f.api.patch, sizes = [];
+    f.api.patch = async (u, body) => {
+      sizes.push(body.size / BLOCK);
+      if (sizes.length === 2 || sizes.length === 4) {
+        doc.hidden = sizes.length === 2;
+        doc.dispatchEvent(new Event('visibilitychange'));
+        now += 4000;
+      }
+      return patch(u, body);
+    };
+    f.store.enqueue([sizedFile(8*BLOCK)], {space_id:ID,id:ID});
+    await f.store.start();
+    assert.deepEqual(sizes, [1,1,1,1,1,1,2]);
+    f.store.destroy();
+  } finally {
+    if (previous) Object.defineProperty(globalThis, 'document', previous);
+    else delete globalThis.document;
+  }
+});
+
+test('rate cap may exceed one MiB or fall below 64 KiB, policy changes break the fast streak', async t => {
+  let now = 0, reads = 0;
+  t.mock.method(performance, 'now', () => now);
+  const f = fixture({policy:async () => ({limit:3, rate: ++reads === 1 ? 0 : 1152})});
+  const put = f.records.put, sizes = [], patch = f.api.patch;
+  f.store.hash = async () => { now = 14900; return SHA; };
+  f.records.put = async r => { if (r.state === 'OPEN' && sizes.length === 1) now = 15001; return put(r); };
+  f.api.patch = async (u,body) => { sizes.push(body.size); return patch(u,body); };
+  f.store.enqueue([sizedFile(6*BLOCK)],{space_id:ID,id:ID});
+  await f.store.start();
+  assert.equal(reads, 2);
+  assert.deepEqual(sizes,[BLOCK,BLOCK,BLOCK,1.5*BLOCK,1.5*BLOCK]);
+  const g = fixture({policy:async () => ({limit:16, rate:1})});
+  g.store.enqueue([sizedFile(257)],{space_id:ID,id:ID});
+  await g.store.start();
+  assert.deepEqual(g.calls.filter(c=>c.startsWith('patch')),['patch:0:256','patch:256:1']);
+});
+
+test('explicit continuation starts at one MiB after pausing an expanded in-flight block', async t => {
+  t.mock.method(performance, 'now', () => 0);
+  const f = fixture(), patch = f.api.patch, sizes = [];
+  f.api.patch = async (u,body) => {
+    sizes.push(body.size / BLOCK);
+    if (sizes.length === 3) f.store.pauseJob(f.store.queue[0]);
+    return patch(u,body);
+  };
+  f.store.enqueue([sizedFile(6*BLOCK)],{space_id:ID,id:ID});
+  await f.store.start();
+  assert.deepEqual(sizes,[1,1,2]);
+  await f.store.continueJob(f.store.queue[0]);
+  await f.store.start();
+  assert.deepEqual(sizes,[1,1,2,1,1]);
+});
+
+test('a rejected PATCH breaks the fast streak, then the retry uses the queried offset', async t => {
+  t.mock.method(performance, 'now', () => 0);
+  const f = fixture(), patch = f.api.patch, sizes = [];
+  f.api.patch = async (u,body) => {
+    sizes.push(body.size / BLOCK);
+    if (sizes.length === 2) throw new ApiError('rejected',409,'UPLOAD_BUSY');
+    return patch(u,body);
+  };
+  f.store.enqueue([sizedFile(5*BLOCK)],{space_id:ID,id:ID});
+  await f.store.start();
+  assert.deepEqual(sizes,[1,1,1,1,2]);
+  assert.equal(f.calls.filter(c=>c==='head').length,2);
 });

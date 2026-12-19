@@ -33,9 +33,7 @@ test('administrator invitation handover, revocation and enable/disable invalidat
   await ensureInviteDialog(page);await admin(page).getByLabel('最多使用次数（1–10000）').fill('2');
   await ensureInviteDialog(page);await admin(page).getByRole('dialog',{name:'创建邀请'}).getByRole('button', { name: '确认', exact: true }).click();
   await expect(notice(page, '邀请已创建')).toContainText('邀请已创建');
-  await expect(admin(page).getByRole('textbox', {name:'一次性邀请码', exact:true})).toHaveCount(0);
-  await admin(page).getByRole('button', { name: '显示一次性邀请码' }).click();
-  const secret = await admin(page).getByRole('textbox', {name:'一次性邀请码', exact:true}).inputValue();
+  const secret = await admin(page).getByRole('textbox', {name:'邀请码', exact:true}).inputValue();
   const password = 'enabled-member-test-password'; site.secrets.push(secret, password);
   expect(await page.evaluate(() => localStorage.length + sessionStorage.length)).toBe(0);
   expect(await page.evaluate(async () => (await indexedDB.databases()).length)).toBe(0);
@@ -45,8 +43,8 @@ test('administrator invitation handover, revocation and enable/disable invalidat
   await admin(page).getByRole('button', {name:'复制并关闭'}).click();
   await expect(notice(page, '邀请码已复制')).toBeVisible();
   if (browserName === 'chromium') expect(await page.evaluate(async expected => (await navigator.clipboard.readText()) === expected, secret)).toBe(true);
-  await expect(admin(page).getByRole('textbox', {name:'一次性邀请码', exact:true})).toHaveCount(0);
-  await expect(admin(page).getByRole('button', { name: '显示一次性邀请码' })).toHaveCount(0);
+  await expect(admin(page).getByRole('textbox', {name:'邀请码', exact:true})).toHaveCount(0);
+  await expect(page.getByRole('dialog', {name: '邀请码', exact: true})).toHaveCount(0);
   const memberContext = await site.context(); const memberPage = await memberContext.newPage();
   await memberPage.goto(site.origin + '/#/register');
   await expect(memberPage.getByRole('heading', { name: '注册', exact: true })).toBeVisible();
@@ -63,7 +61,7 @@ test('administrator invitation handover, revocation and enable/disable invalidat
   await request(memberPage, '/api/v1/admin/users', 'GET', undefined, undefined, 403);
   await page.getByRole('menuitem', { name: '刷新页面', exact: true }).click();
   await expect(admin(page).locator('.el-table__body-wrapper tr').first()).toContainText('1');await expect(admin(page).locator('.el-table__body-wrapper tr').first()).toContainText('2');
-  await admin(page).getByRole('button', { name: '撤销邀请', exact: true }).click();
+  await rowAction(page, admin(page).locator('.el-table__body-wrapper tr').first(), '撤销邀请');
   await confirm(page, '撤销邀请'); await expect(notice(page, '邀请撤销已确认')).toContainText('邀请撤销已确认');
   await request(memberPage, '/api/v1/auth/register', 'POST', { login: 'unused_member', display_name: 'Unused', password, invite_token: secret, credential_mode: 'cookie' }, undefined, 409);
   await page.locator('.sidebar').getByRole('menuitem', { name: '用户管理', exact: true }).click();
@@ -104,11 +102,19 @@ test('profile and resource management distinguish inheritance from unlimited rat
   expect((await request(page,path+'/upload-concurrency')).body.override).toBe(3);
   expect((await request(page,path+'/download-concurrency')).body.override).toBe(1);
   expect((await request(page,path+'/transfer-rates')).body.override).toEqual({upload_kib_s:0,download_kib_s:null});
-  await page.getByRole('menuitem',{name:'空间管理',exact:true}).click();
-  await page.getByRole('button',{name:'修改实例默认速率'}).click();
+  await page.locator('.sidebar').getByRole('menuitem',{name:'资源管理',exact:true}).click();
+  await expect(page).toHaveURL(site.origin + '/#/admin/resources');
+  await expect(page.getByRole('heading',{name:'传输管理'})).toBeVisible();
+  const rate = label => admin(page).locator('dt').filter({hasText:label}).locator('xpath=following-sibling::dd[1]');
+  await expect(rate('用户默认上传速率')).toHaveText('不限速');
+  await expect(rate('用户默认下载速率')).toHaveText('不限速');
+  await page.getByRole('button',{name:'修改用户默认速率'}).click();
   await page.getByLabel('下载速率',{exact:true}).fill('256');
   await page.getByRole('dialog').getByRole('button',{name:'确认',exact:true}).click();
   await expect(page.getByRole('dialog')).toBeHidden();
+  await expect(rate('用户默认下载速率')).toHaveText('256 KiB/s');
+  await page.getByRole('menuitem',{name:'刷新页面'}).click();
+  await expect(rate('用户默认下载速率')).toHaveText('256 KiB/s');
   expect((await request(page,path+'/transfer-rates')).body.effective.download_kib_s).toBe(256);
 });
 
@@ -138,8 +144,8 @@ test('administrator manages private/public/contribution quotas and physical budg
   await ensureLimits(page,false);await contribution.getByLabel('节点上限', { exact: true }).fill('15');
   await admin(page).getByRole('button', { name: '确认', exact: true }).click();
   await expect(notice(page, '用户资源已更新')).toContainText('用户资源已更新');
-  await page.locator('.sidebar').getByRole('menuitem', { name: '空间管理', exact: true }).click();
-  await expect(page.getByRole('heading', {name:'空间管理', exact:true})).toBeVisible();
+  await page.locator('.sidebar').getByRole('menuitem', { name: '资源管理', exact: true }).click();
+  await expect(page.getByRole('heading', {name:'资源管理', exact:true})).toBeVisible();
   await ensureLimits(page,false);await admin(page).getByLabel('字节上限', { exact: true }).fill('2097152');
   await ensureLimits(page,false);await admin(page).getByLabel('节点上限', { exact: true }).fill('300');
   await admin(page).getByRole('button', { name: '确认', exact: true }).click();
@@ -151,7 +157,7 @@ test('administrator manages private/public/contribution quotas and physical budg
   // 只准备 16 字节预留来验证预算下界，不实现或验收上传 UI。
   await request(page, '/api/v1/uploads', 'POST', { client_upload_id: '70000000-0000-4000-8000-000000000004', space_id: own.id, parent_id: own.root_node_id, name: 'budget-fixture', length: '16' }, undefined, 201);
   await page.getByRole('menuitem', {name:'刷新页面', exact:true}).click();
-  await expect(admin(page).locator('dt').filter({ hasText: /^P \+ R$/u }).locator('+ dd')).toHaveText('16 B');
+  await expect(admin(page).locator('dt').filter({ hasText: /^P \+ R$/u }).locator('xpath=following-sibling::dd[1]')).toHaveText('16 B');
   await ensureLimits(page,true);await admin(page).getByLabel('内容预算（字节）', { exact: true }).fill('0');
   await admin(page).getByRole('button', { name: '确认', exact: true }).click();
   await expect(notice(page, '低于当前已计费内容加预留')).toContainText('低于当前已计费内容加预留');
@@ -184,8 +190,8 @@ test('administrator 412 refresh requires a new decision; lost budget response is
     };
   });
   await page.reload();
-  await page.locator('.sidebar').getByRole('menuitem', { name: '空间管理', exact: true }).click();
-  await expect(page.getByRole('heading', {name:'空间管理', exact:true})).toBeVisible();
+  await page.locator('.sidebar').getByRole('menuitem', { name: '资源管理', exact: true }).click();
+  await expect(page.getByRole('heading', {name:'资源管理', exact:true})).toBeVisible();
   await ensureLimits(page,true);await admin(page).getByLabel('内容预算（字节）', { exact: true }).fill('20971520');
   await admin(page).getByRole('button', { name: '确认', exact: true }).click();
   await expect(notice(page, '操作结果未知')).toContainText('操作结果未知');
@@ -222,7 +228,7 @@ test('bounded invitation paging and late secret delivery after navigation', asyn
   await expect(page.getByRole('heading', { name: '账户资料', exact: true })).toBeVisible();
   await page.evaluate(() => window.releaseInviteResponse());
   await open(page); await page.locator('.sidebar').getByRole('menuitem', { name: '邀请管理', exact: true }).click();
-  await expect(admin(page).getByRole('button', { name: '显示一次性邀请码' })).toHaveCount(0);
+  await expect(page.getByRole('dialog', {name: '邀请码', exact: true})).toHaveCount(0);
   expect(await page.evaluate(() => localStorage.length + sessionStorage.length)).toBe(0);
 });
 
@@ -239,10 +245,14 @@ test('lost invitation creation response leaves metadata only and never creates a
   let creates = 0; page.on('request', r => { if (r.url().endsWith('/api/v1/admin/invites') && r.method() === 'POST') creates++; });
   const response = page.waitForResponse(r => r.url().endsWith('/api/v1/admin/invites') && r.request().method() === 'POST');
   await ensureInviteDialog(page);await admin(page).getByRole('dialog',{name:'创建邀请'}).getByRole('button', { name: '确认', exact: true }).click();
-  site.secrets.push((await (await response).json()).token);
+  const token = (await (await response).json()).token;
+  site.secrets.push(token);
   await expect(notice(page, '操作结果未知')).toContainText('操作结果未知');
-  await expect(admin(page).locator('.el-table__body-wrapper tr')).toHaveCount(1); expect(creates).toBe(1);
-  await expect(admin(page).getByRole('button', { name: '显示一次性邀请码' })).toHaveCount(0);
+  await expect(admin(page).locator('.el-table__body-wrapper tr')).toHaveCount(1);
+  await expect(page.getByRole('dialog', {name: '邀请码', exact: true})).toHaveCount(0);
+  await page.getByRole('button', {name:'查看邀请码', exact:true}).click();
+  expect(await page.getByRole('textbox', {name:'邀请码', exact:true}).inputValue() === token).toBe(true);
+  expect(creates).toBe(1);
 });
 
 test('controlled hidden event clears shown invitation secrets; real logout clears them again', async ({ page, site }) => {
@@ -260,43 +270,39 @@ test('controlled hidden event clears shown invitation secrets; real logout clear
   await expect(page.getByRole('button', { name: '重新核对身份', exact: true })).toBeHidden();
   await expect(expiry).toHaveValue('12345');
   expect(await expiry.evaluate(node => node === window.adminDraft && document.activeElement === node)).toBe(true);
-  async function reveal() {
-    const openDialog=page.getByRole('dialog',{name:'创建邀请'});if(await openDialog.isVisible())await openDialog.getByRole('button',{name:'Close this dialog'}).click();
-    await page.locator('.sidebar').getByRole('menuitem', { name: '邀请管理', exact: true }).click();
-    await ensureInviteDialog(page);await admin(page).getByRole('dialog',{name:'创建邀请'}).getByRole('button', { name: '确认', exact: true }).click();
-    await admin(page).getByRole('button', { name: '显示一次性邀请码' }).click();
-    site.secrets.push(await admin(page).getByRole('textbox', {name:'一次性邀请码', exact:true}).inputValue());
-  }
-  await reveal();
+  await page.getByRole('dialog', {name:'创建邀请', exact:true}).getByRole('button', {name:'确认', exact:true}).click();
+  const dialog = page.getByRole('dialog', {name:'邀请码', exact:true});
+  const token = await dialog.getByRole('textbox').inputValue();
+  site.secrets.push(token);
   // Headless Shell 不随 bringToFront 改变可见性；明确注入事件，仅验证应用处理，不冒充桌面切换证据。
   await page.evaluate(() => {
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
     document.dispatchEvent(new Event('visibilitychange'));
   });
-  await expect(page.getByRole('textbox', {name:'一次性邀请码', exact:true})).toHaveCount(0);
+  await expect(page.getByRole('textbox', {name:'邀请码', exact:true})).toHaveCount(0);
   await page.evaluate(() => {
     Reflect.deleteProperty(document, 'visibilityState');
     document.dispatchEvent(new Event('visibilitychange'));
   });
   await expect(page.getByRole('button', { name: '重新核对身份', exact: true })).toBeHidden();
   await expect(page.getByRole('heading', { name: '邀请管理', exact: true })).toBeVisible();
-  await expect(page.getByRole('textbox', {name:'一次性邀请码', exact:true})).toHaveCount(0);
-  await reveal();
-  const dialog = page.getByRole('dialog', {name:'一次性邀请码', exact:true});
+  await expect(page.getByRole('textbox', {name:'邀请码', exact:true})).toHaveCount(0);
+  await page.getByRole('button', {name:'查看邀请码', exact:true}).click();
+  expect(await dialog.getByRole('textbox').inputValue() === token).toBe(true);
   await page.evaluate(() => Object.defineProperty(navigator.clipboard, 'writeText', {
     configurable:true, value:async () => { throw new DOMException('Denied', 'NotAllowedError'); }
   }));
   await dialog.getByRole('button', {name:'复制并关闭'}).click();
   await expect(notice(page, '请选中邀请码后手动复制')).toBeVisible();
-  await expect(dialog.getByRole('textbox', {name:'一次性邀请码', exact:true})).toBeVisible();
+  await expect(dialog.getByRole('textbox', {name:'邀请码', exact:true})).toBeVisible();
   await dialog.getByRole('button', {name:'Close this dialog'}).click();
   await expect(dialog).toHaveCount(0);
-  await ensureInviteDialog(page);
-  await page.getByRole('dialog',{name:'创建邀请'}).getByRole('button',{name:'确认',exact:true}).click();
-  await expect(admin(page).getByRole('button', {name:'显示一次性邀请码'})).toBeVisible();
-  await page.getByRole('menuitem', { name: '退出登录', exact: true }).click();await page.getByRole('button',{name:'确认退出登录',exact:true}).click();
-  await expect(notice(page, '已确认登出。')).toHaveText('已确认登出。');
-  await expect(page.getByRole('textbox', {name:'一次性邀请码', exact:true})).toHaveCount(0);
+  await page.getByRole('button', {name:'查看邀请码', exact:true}).click();
+  await expect(dialog).toBeVisible();
+  await request(page, '/api/v1/auth/session', 'DELETE', undefined, undefined, 204);
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', {persisted:true})));
+  await expect(page.getByRole('heading', {name:'登录', exact:true})).toBeVisible();
+  await expect(page.getByRole('textbox', {name:'邀请码', exact:true})).toHaveCount(0);
   await expect(page.getByRole('menuitem', { name: '用户管理', exact: true })).toHaveCount(0);
 });
 
@@ -397,28 +403,128 @@ test('selected invitations are revoked by one batch request', async ({page, site
   await open(page);
   await page.getByRole('menuitem',{name:'邀请管理',exact:true}).click();
   await page.locator('.admin .el-table__header-wrapper').getByRole('checkbox').check();
-  await page.getByRole('button',{name:'撤销所选邀请'}).click();
+  await page.getByRole('button',{name:'撤销所选'}).click();
   const result = page.waitForResponse(r=>r.url().endsWith('/invites/batch/revoke'));
   await page.getByRole('button',{name:'确认撤销邀请'}).click();
   expect((await (await result).json()).items.map(i=>i.outcome)).toEqual(['SUCCEEDED','SUCCEEDED']);
   await expect(page.locator('.admin .el-table__body-wrapper tr').filter({hasText:'已撤销'})).toHaveCount(2);
 });
 
-test('login gives the same credential error for wrong password, missing user and disabled member', async ({page,site}) => {
-  await login(page,site.origin);
-  const user=await member(page,site);
-  const path='/api/v1/admin/users/'+user.id;
-  const detail=await request(page,path);
-  await request(page,path,'PATCH',{enabled:false},detail.etag);
-  const visitor=await (await site.context()).newPage();
-  for(const name of ['administrator','missing_user','member_one']){
-    await visitor.goto(site.origin+'/#/login');
-    await visitor.getByLabel('登录名',{exact:true}).fill(name);
-    await visitor.getByLabel('密码',{exact:true}).fill(name==='member_one'?'member-admin-test-password':'incorrect-password');
-    const result=visitor.waitForResponse(r=>r.url().endsWith('/api/v1/auth/sessions')&&r.request().method()==='POST');
-    await visitor.getByRole('button',{name:'登录',exact:true}).click();
-    expect((await result).status()).toBe(401);
-    await expect(notice(visitor,'用户名或密码错误。')).toHaveText('用户名或密码错误。');
-    await visitor.reload();
-  }
+async function checkLoginFailure(visitor, origin, name, disabled = false) {
+  await visitor.goto(origin + '/#/login');
+  await visitor.getByLabel('登录名', {exact: true}).fill(name);
+  await visitor.getByLabel('密码', {exact: true}).fill(disabled ? 'member-admin-test-password' : 'incorrect-password');
+  const result = visitor.waitForResponse(r => r.url().endsWith('/api/v1/auth/sessions') && r.request().method() === 'POST');
+  await visitor.getByRole('button', {name: '登录', exact: true}).click();
+  const response = await result;
+  expect(response.status()).toBe(disabled ? 403 : 401);
+  expect((await response.json()).error.code).toBe(disabled ? 'ACCOUNT_DISABLED' : 'INVALID_CREDENTIALS');
+  const message = disabled ? '账户已禁用，请联系管理员。' : '账户或密码错误。';
+  await expect(notice(visitor, message)).toHaveText(message);
+}
+
+// Separate instances keep registration and login attempts within the per-source burst limit.
+test('login rejection gives the same message for a wrong password and a missing account', async ({page, site}) => {
+  await checkLoginFailure(page, site.origin, 'administrator');
+  await page.reload();
+  await checkLoginFailure(page, site.origin, 'missing_user');
+});
+
+test('login rejection reports a disabled account only after a correct password', async ({page, site}) => {
+  await login(page, site.origin);
+  const user = await member(page, site);
+  const path = '/api/v1/admin/users/' + user.id;
+  const detail = await request(page, path);
+  await request(page, path, 'PATCH', {enabled: false}, detail.etag);
+  const visitor = await (await site.context()).newPage();
+  await checkLoginFailure(visitor, site.origin, 'member_one');
+  await visitor.reload();
+  await checkLoginFailure(visitor, site.origin, 'member_one', true);
+});
+
+test('revoked invitation can be reviewed until deleted and a lost deletion reply is retried explicitly', async ({page, site}) => {
+  await page.addInitScript(() => {
+    const original = window.fetch;
+    let lose = true;
+    window.fetch = async (...args) => {
+      const response = await original(...args);
+      if (lose && args[1]?.method === 'PUT' && args[0].endsWith('/history')) {
+        lose = false;
+        await response.arrayBuffer();
+        throw new TypeError('Controlled deletion response loss');
+      }
+      return response;
+    };
+  });
+  await login(page, site.origin);
+  const base = '/api/v1/admin/invites';
+  const {invite, token} = (await request(page, base, 'POST', {}, undefined, 201)).body;
+  site.secrets.push(token);
+  const path = base + '/' + invite.id;
+  await request(page, path, 'DELETE', undefined, undefined, 204);
+  await open(page);
+  await page.getByRole('menuitem', {name:'邀请管理', exact:true}).click();
+  const row = admin(page).locator('.el-table__body-wrapper tr').first();
+  await expect(row).toContainText('已撤销');
+  const dialog = page.getByRole('dialog', {name:'邀请码', exact:true});
+  await page.evaluate(() => Object.defineProperty(navigator.clipboard, 'writeText', {
+    configurable:true, value:() => new Promise(done => { window.finishCopy = done; })
+  }));
+  await rowAction(page, row, '查看邀请码');
+  expect(await dialog.getByRole('textbox').inputValue() === token).toBe(true);
+  await dialog.getByRole('button', {name:'复制并关闭'}).click();
+  await dialog.getByRole('button', {name:'Close this dialog'}).click();
+  await expect(dialog).toHaveCount(0);
+  await rowAction(page, row, '查看邀请码');
+  await expect(dialog).toBeVisible();
+  await page.evaluate(() => window.finishCopy());
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole('button', {name:'Close this dialog'}).click();
+  await expect(dialog).toHaveCount(0);
+
+  let deletes = 0;
+  page.on('request', r => { if (r.url().endsWith(path + '/history')) deletes++; });
+  await rowAction(page, row, '删除记录');
+  await expect(page.getByRole('dialog')).toContainText('所有管理员');
+  await confirm(page, '删除');
+  await expect(notice(page, '删除结果未知')).toBeVisible();
+  await expect(row).toHaveCount(0);
+  expect(deletes).toBe(1);
+  await page.getByRole('button', {name:/重试删除结果未知/}).click();
+  await expect(page.getByRole('dialog')).toContainText(invite.id);
+  await confirm(page, '删除');
+  await expect(notice(page, '邀请记录已删除')).toBeVisible();
+  expect(deletes).toBe(2);
+  await request(page, path + '/reveal', 'POST', {}, undefined, 404);
+});
+
+test('mixed invitation deletion keeps active records and refreshes after external deletion', async ({page, site}) => {
+  await login(page, site.origin);
+  const base = '/api/v1/admin/invites';
+  const active = (await request(page, base, 'POST', {}, undefined, 201)).body;
+  const revoked = (await request(page, base, 'POST', {}, undefined, 201)).body;
+  site.secrets.push(active.token, revoked.token);
+  await request(page, base + '/' + revoked.invite.id, 'DELETE', undefined, undefined, 204);
+  await open(page);
+  await page.getByRole('menuitem', {name:'邀请管理', exact:true}).click();
+  await admin(page).locator('.el-table__header-wrapper').getByRole('checkbox').check();
+  await page.getByRole('button', {name:'删除所选'}).click();
+  const result = page.waitForResponse(r => r.url().endsWith('/invites/batch/hide'));
+  await confirm(page, '删除');
+  expect((await (await result).json()).items.map(i => i.outcome).sort()).toEqual(['REJECTED','SUCCEEDED']);
+  await expect(notice(page, '邀请仍有效')).toBeVisible();
+  const rows = admin(page).locator('.el-table__body-wrapper tr');
+  await expect(rows).toHaveCount(1);
+  await expect(rows.first()).toContainText('有效');
+  const path = base + '/' + active.invite.id;
+  // ANOF has one administrator. Use an independent session for the external change.
+  const other = await (await site.context()).newPage();
+  await login(other, site.origin);
+  await request(other, path, 'DELETE', undefined, undefined, 204);
+  await request(other, path + '/history', 'PUT', {hidden:true});
+  await rowAction(page, rows.first(), '查看邀请码');
+  await expect(notice(page, '邀请记录不存在')).toBeVisible();
+  await expect(page.getByRole('button', {name:'创建邀请'})).toBeVisible();
+  await expect(rows).toHaveCount(0);
+  await expect(page.getByRole('dialog', {name:'邀请码', exact:true})).toHaveCount(0);
 });

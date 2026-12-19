@@ -104,15 +104,16 @@ def serve(args):
     # 后端只使用自身构建时链接配置，不继承浏览器私有动态库设置。
     os.environ.pop('LD_LIBRARY_PATH', None)
     os.environ.pop('ALSA_CONFIG_PATH', None)
+    require(run_command([args.anof, '--version']).strip() == b'ANOF 0.2.5', 'expected ANOF 0.2.5')
     with tempfile.TemporaryDirectory(prefix='anof-web-e2e-') as directory:
         base = Path(directory)
         root = base / 'instance'; root.mkdir()
         initialize(args.anof, root)
         metadata = root / '.anof'
-        require(json.loads((metadata / 'instance.json').read_text())['format_version'] == 10, 'unexpected instance format')
+        require(json.loads((metadata / 'instance.json').read_text())['format_version'] == 11, 'unexpected instance format')
         db = sqlite3.connect((metadata / 'metadata.sqlite3').as_uri() + '?mode=ro', uri=True)
         try:
-            require(db.execute('PRAGMA user_version').fetchone() == (10,), 'unexpected database format')
+            require(db.execute('PRAGMA user_version').fetchone() == (11,), 'unexpected database format')
         finally:
             db.close()
         public_port, other_port = port(), port()

@@ -47,7 +47,7 @@ function concurrencySection(api: AdminApi, user: string, direction: Direction, s
 
 function rateSection(api: AdminApi, user: string | null, signal: AbortSignal): Section {
     return {
-        title: user ? '账户速率' : '实例默认速率', kind: 'rates', labels: ['上传速率', '下载速率'],
+        title: user ? '账户速率' : '用户默认速率', kind: 'rates', labels: ['上传速率', '下载速率'],
         async load(change) {
             const rate = (v: string) => v === '' ? null : Number(v);
             const policy = await api.rates(user, signal, change && {

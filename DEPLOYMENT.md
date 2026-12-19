@@ -1,10 +1,10 @@
 # 部署 ANOF-Web
 
-ANOF-Web v0.2.2 配套 [ANOF v0.2.4](https://github.com/Juruoer/ANOF/tree/ce7bf5e32976c885b056075306fb82cb157f8f88)。请先部署 ANOF，再按 [Web 构建说明](README.md#从源码构建) 生成 `dist/`。如果要把 Web 放在现有 ANOF 服务器上，请看[同机部署](#同机部署)；如果要用另一台服务器提供 Web，请看[分机部署](#分机部署)。两种方式都让浏览器通过同一个 HTTPS 地址访问页面和 API。以下以 nginx 为例。
+ANOF-Web v0.2.3 配套 [ANOF v0.2.5](https://github.com/Juruoer/ANOF/tree/177672b5e395b8a9c471942e32474ae27e0e064e)。请先部署 ANOF，再按 [Web 构建说明](README.md#从源码构建) 生成 `dist/`。如果要把 Web 放在现有 ANOF 服务器上，请看[同机部署](#同机部署)；如果要用另一台服务器提供 Web，请看[分机部署](#分机部署)。两种方式都让浏览器通过同一个 HTTPS 地址访问页面和 API。以下以 nginx 为例。
 
 ## 同机部署
 
-如果 README 所列版本的 ANOF 已部署在这台服务器上，可以让现有的 HTTPS 站点同时提供 Web 页面。开始前，按 [ANOF 的 nginx 配置说明](https://github.com/Juruoer/ANOF/blob/ce7bf5e32976c885b056075306fb82cb157f8f88/deploy/README.md#配置-nginx) 配好 API 代理，确认站点域名与 `public_origin` 一致，且浏览器信任站点证书。
+如果 README 所列版本的 ANOF 已部署在这台服务器上，可以让现有的 HTTPS 站点同时提供 Web 页面。开始前，按 [ANOF 的 nginx 配置说明](https://github.com/Juruoer/ANOF/blob/177672b5e395b8a9c471942e32474ae27e0e064e/deploy/README.md#配置-nginx) 配好 API 代理，确认站点域名与 `public_origin` 一致，且浏览器信任站点证书。
 
 把**整个** `dist/` 复制到这台服务器，例如使首页位于 `/srv/anof-web/dist/index.html`，并允许 nginx 工作进程读取该目录。在 nginx 的 `http` 配置中加载发行版提供的 `mime.types`，使 JS 模块、CSS 等按正确类型返回。
 
@@ -103,6 +103,8 @@ server {
 A 的示例关闭请求日志，B 沿用 API 模板的脱敏日志。自定义配置时，避免记录 Cookie、授权头和含敏感参数的请求地址。两层代理都应保留流式转发、条件请求头、Range 和 Upload-Offset。不要自动重试写入或用静态错误页替换 API 的 409、429 和 503 响应，客户端需要读取错误码并核对上传进度。
 
 ## 检查配置
+
+上传会按网络情况调整分块大小。请确保从浏览器到 API 的每层代理都允许至少 8 MiB 的 PATCH 请求体。若小文件能上传、大文件在提速后收到 413，请逐层检查请求体大小限制。
 
 在每台改过配置的机器上运行 `sudo nginx -t`，通过后按该机器的服务管理方式重新加载 nginx。在浏览器打开公开域名，检查首页和静态资源能加载、`/health/ready` 返回就绪信息，再登录、上传一个小文件并下载核对。浏览器开发者工具中，页面和 API 应使用相同的 HTTPS 协议、主机和端口。
 

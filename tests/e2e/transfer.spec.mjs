@@ -1,4 +1,4 @@
-import {rowAction,closeDialogs} from './actions.mjs';
+import {countFileDigests,rowAction,closeDialogs} from './actions.mjs';
 import { test, expect, login, notice } from './fixture.mjs';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -69,7 +69,25 @@ test('real Worker zero and multi-chunk uploads, native Unicode HTML downloads an
  expect(result).toEqual({head:200,length:String(bytes.length),headSize:0,etag:`"sha256-${digest(bytes)}"`,range:206,rangeLength:3,contentRange:`bytes 1-3/${bytes.length}`,conditional:304,mismatch:412,unsat:416,fallback:200});
 });
 
+test('adaptive PATCH sizes grow after fast confirmations and preserve offsets and content',async({page,site})=>{
+ await login(page,site.origin);await allowance(page);await open(page);await target(page);
+ // 仅缩放页面单调时钟，稳定触发快速确认。真实 HTTPS 请求和下载不作性能测量。
+ await page.evaluate(()=>{
+  const now=performance.now.bind(performance), start=now();
+  Object.defineProperty(performance,'now',{configurable:true,value:()=>start+(now()-start)/100});
+ });
+ const observed=[];page.on('request',r=>{if(r.method()==='PATCH')observed.push(r);});
+ const mib=1024*1024, bytes=Buffer.alloc(6*mib+17,65), name='adaptive.bin';
+ for(let i=0;i<=6;i++)bytes[i*mib]=i;
+ await publish(page,name,bytes);
+ const headers=await Promise.all(observed.map(r=>r.allHeaders()));
+ expect(headers.map(h=>Number(h['content-length']))).toEqual([mib,mib,2*mib,2*mib,17]);
+ expect(headers.map(h=>Number(h['upload-offset']))).toEqual([0,mib,2*mib,4*mib,6*mib]);
+ await downloaded(page,bytes,name);
+});
+
 test('unknown PATCH persists responsibility; reload wrong-file rejection and explicit server-offset recovery publish once',async({page,site})=>{
+ await countFileDigests(page);
  await page.addInitScript(()=>{const original=window.fetch;let lost=false;window.fetch=async(...args)=>{const response=await original(...args);if(!window.transferFaultOff&&!lost&&args[1]?.method==='PATCH'&&String(args[0]).includes('/uploads/')){lost=true;await response.arrayBuffer();throw new TypeError('Controlled PATCH response loss');}return response;};});
  await login(page,site.origin);await allowance(page);await open(page);await target(page);const bytes=Buffer.alloc(1048576+31,90);const name='recover.bin';
  await enqueue(page,name,bytes);
@@ -81,6 +99,7 @@ test('unknown PATCH persists responsibility; reload wrong-file rejection and exp
  await page.getByRole('dialog',{name:'继续上传'}).getByLabel('重新选择原文件').setInputFiles({name,mimeType:'application/octet-stream',buffer:bytes});
  await page.getByRole('dialog',{name:'继续上传'}).getByRole('button',{name:'确认'}).click();try { await completed(page); }
  catch { const status=await page.locator('.anof-notification').allTextContents().then(messages => messages.join(' '));const known=['请重新选择原文件。','重新选择的文件摘要不同，拒绝恢复。','HEAD 与 GET','操作结果未知'];test.info().annotations.push({type:'safe-failure',description:'Recovery diagnostic: '+(known.find(value=>status.includes(value))??'unclassified')+'; writes='+writes});throw Error('Recovery publication not observed'); }expect(writes).toBe(2);
+ expect(await page.evaluate(()=>window.hashRuns)).toBe(2);
  await expect(page.getByRole('dialog',{name:'继续上传'})).toBeHidden();await downloaded(page,bytes,name);const uploads=await api(page,'/api/v1/uploads?limit=100');expect(uploads.body.items.length).toBe(1);expect(uploads.body.items[0].state).toBe('COMPLETED');
 });
 
@@ -137,8 +156,24 @@ test('real cross-tab exclusion and unavailable Web Locks prohibit recovery write
  await page.evaluate(saved=>{const channel=new BroadcastChannel(`anof-uploads|${saved.instance_id}|${saved.user_id}`);channel.postMessage('changed');channel.close();},saved);await refreshed;
  await expect(historyRow).toHaveAttribute('data-retained-probe','yes');await expect(page.getByRole('menuitem',{name:'删除记录',exact:true})).toBeVisible();await page.keyboard.press('Escape');
  // 留下一个可恢复的 OPEN，再释放本页 File 所有权，模拟整页重载。
- await target(page);await page.route('**/api/v1/uploads/*', route=>route.request().method()==='PATCH'?route.abort():route.continue());
- await enqueue(page,'locked-open.txt',Buffer.from('lock'));await expect(notice(page, '操作结果未知')).toContainText('操作结果未知');
+ await target(page);
+ let aborted = 0;
+ await page.route('**/api/v1/uploads/*', route => {
+   if (route.request().method() !== 'PATCH') return route.continue();
+   aborted++;
+   return route.abort();
+ });
+ await enqueue(page,'locked-open.txt',Buffer.from('lock'));
+ try {
+   await expect(notice(page, '操作结果未知')).toContainText('操作结果未知');
+ } catch (error) {
+   const messages = (await page.locator('.anof-notification').allTextContents()).join(' ');
+   const match = ['操作结果未知','无法读取','已暂停','上传完成','上传中断','上传失败','服务器响应','记录已满'].filter(t=>messages.includes(t));
+   const record = (await localRows(page)).find(r=>r.name==='locked-open.txt');
+   test.info().annotations.push({type:'safe-failure',description:`Recovery setup: interrupted=${aborted}, persisted=${record?.state ?? 'none'}, signals=${match.join(',')}`});
+   throw error;
+ }
+ expect(aborted).toBe(1);
  const openRow=(await localRows(page)).find(r=>r.name==='locked-open.txt');
  await page.reload();
  const key=`anof-upload|${saved.origin}|${saved.instance_id}|${saved.user_id}|${openRow.client_upload_id}`;
@@ -391,4 +426,79 @@ test('instance budget rejects only the second file despite available private quo
     await page.locator('.sidebar').getByRole('menuitem',{name:'上传历史',exact:true}).click();
     await completed(page,'first.txt');
     await expect(rows(page)).toHaveCount(1);
+});
+
+test('paused uploads resume after reload and a new login, closing the dialog before sending PATCH', async ({page, context, site}) => {
+  await countFileDigests(context);
+  await context.addInitScript(() => {
+    const fetch = window.fetch;
+    window.fetch = async (...args) => {
+      if (args[1]?.method === 'PATCH' && String(args[0]).includes('/uploads/')) {
+        await new Promise(resolve => { window.releasePatch = resolve; });
+      }
+      if (args[1]?.method === 'HEAD' && window.holdCheck) {
+        window.holdCheck = false;
+        const reply = await fetch(...args);
+        await new Promise(resolve => { window.releaseCheck = resolve; });
+        return reply;
+      }
+      return fetch(...args);
+    };
+  });
+  await login(page,site.origin);
+  await allowance(page);
+  await open(page);
+  const bytes = Buffer.alloc(1048576 + 31, 72);
+  for (const name of ['reload.bin', 'relogin.bin']) {
+    await page.evaluate(() => { delete window.releasePatch; });
+    await enqueue(page, name, bytes);
+    await page.waitForFunction(() => !!window.releasePatch);
+    await page.getByRole('button', {name:'暂停：' + name, exact:true}).click();
+    await page.evaluate(() => window.releasePatch());
+    await expect.poll(async () => (await localRows(page)).find(r => r.name === name)?.confirmed_offset).toBe('1048576');
+    if (name === 'reload.bin') {
+      await page.reload();
+    } else {
+      await page.getByRole('menuitem',{name:'退出登录',exact:true}).click();
+      await page.getByRole('button',{name:'确认退出登录',exact:true}).click();
+      await expect(page.getByRole('heading',{name:'登录',exact:true})).toBeVisible();
+      await page.close();
+      page = await context.newPage();
+      await login(page,site.origin);
+      await open(page);
+    }
+    const dialog = page.getByRole('dialog', {name:'继续上传'});
+    const picker = dialog.getByLabel('重新选择原文件');
+    const confirm = dialog.getByRole('button', {name:'确认', exact:true});
+    await rowAction(page, row(page,name), '继续上传');
+    await picker.setInputFiles({name,mimeType:'application/octet-stream',buffer:bytes});
+    await dialog.getByRole('button',{name:'取消',exact:true}).click();
+    await expect(dialog).toHaveCount(0);
+    await rowAction(page, row(page,name), '继续上传');
+    await expect(confirm).toBeDisabled();
+    await picker.setInputFiles({name,mimeType:'application/octet-stream',buffer:bytes});
+    if (name === 'reload.bin') {
+      await page.evaluate(() => { window.holdCheck = true; });
+      await confirm.click();
+      await page.waitForFunction(() => !!window.releaseCheck);
+      await expect(dialog).toContainText('正在核对服务器上传状态');
+      await expect(picker).toBeDisabled();
+      await expect(confirm).toBeDisabled();
+      await expect(dialog.getByRole('button',{name:'取消',exact:true})).toBeDisabled();
+      await page.keyboard.press('Escape');
+      await expect(dialog).toBeVisible();
+      await expect(notice(page, '服务器响应超时')).toBeVisible({timeout:15000});
+      await expect(confirm).toBeEnabled();
+      await expect(dialog).toContainText(name);
+    }
+    await confirm.click();
+    await page.waitForFunction(() => !!window.releasePatch);
+    await expect(dialog).toHaveCount(0);
+    expect(await page.evaluate(() => window.hashRuns)).toBe(1);
+    await page.evaluate(() => window.releaseCheck?.());
+    await page.evaluate(() => window.releasePatch());
+    await completed(page, name);
+    await downloaded(page, bytes, name);
+  }
+  expect((await api(page,'/api/v1/uploads?limit=100')).body.items).toHaveLength(2);
 });

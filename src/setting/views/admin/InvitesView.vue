@@ -3,21 +3,21 @@ import DataTable from '../../../components/DataTable.vue';
 import {computed, onBeforeUnmount, ref, watch} from 'vue';
 import type {AdminPageContext} from '../../page.ts';
 import {cursorPagination, dateText, type TableOptions} from '../../../components/table.ts';
-import {inviteStatus, type Invite} from '../../protocol.ts';
+import {inputInteger, inviteStatus, type Invite} from '../../protocol.ts';
 import {ElButton, ElInput} from 'element-plus';
 
 import Dialog from '../../../components/Dialog.vue';
 import {notify} from '../../../components/notifications.ts';
 import {describeFailure} from '../../../api/errors.ts';
-import {inputInteger} from '../../protocol.ts';
 
 const {context} = defineProps<{ context: AdminPageContext }>();
 const {s, confirm} = context;
-const inviting = ref(false), count = ref('1'), seconds = ref('604800'), secret = ref('');
-watch(() => s.value.secretId, id => { if (!id) secret.value = ''; }, {flush: 'sync'});
+const inviting = ref(false), count = ref('1'), seconds = ref('604800');
+const secret = computed(() => s.value.secret);
+const copying = ref(false);
+watch(() => s.value.secretEpoch, () => { copying.value = false; }, {flush: 'sync'});
 
 function clearSecret() {
-    secret.value = '';
     s.value.clearSecret();
 }
 function hidden() {
@@ -31,20 +31,19 @@ onBeforeUnmount(() => {
     clearSecret();
 });
 
-const copying = ref(false);
 async function copySecret() {
     if (!secret.value || copying.value) return;
-    const id = s.value.secretId;
+    const epoch = s.value.secretEpoch;
     copying.value = true;
     try {
         await navigator.clipboard.writeText(secret.value);
-        if (s.value.secretId !== id) return;
+        if (s.value.secretEpoch !== epoch) return;
         clearSecret();
         notify('邀请码已复制。', 'success');
     } catch {
-        if (s.value.secretId === id) notify('无法访问剪贴板，请选中邀请码后手动复制。', 'warning');
+        if (s.value.secretEpoch === epoch) notify('无法访问剪贴板，请选中邀请码后手动复制。', 'warning');
     } finally {
-        copying.value = false;
+        if (s.value.secretEpoch === epoch) copying.value = false;
     }
 }
 
@@ -57,6 +56,13 @@ async function createInvite() {
         notify(describeFailure(error), 'error');
     }
 }
+const deletionWarning = '删除后所有管理员都无法再查看这些记录及邀请码，操作无法撤销。';
+function retryDeletes() {
+    const ids = s.value.pendingDeletes;
+    confirm('重试删除邀请记录', `再次删除以下结果未知的记录？${ids.join('、')}。${deletionWarning}`, '确认删除',
+        () => s.value.retryDeletes(ids));
+}
+
 const invites = computed<TableOptions<Invite>>(() => ({
     label: '邀请列表',
     pagination: cursorPagination(s.value),
@@ -81,33 +87,43 @@ const invites = computed<TableOptions<Invite>>(() => ({
         sortable: true,
         value: i => dateText(i.expires_at)
     }, {key: 'revoked_at', label: '撤销时间', sortable: true, value: i => dateText(i.revoked_at)}],
-    actions: i => i.revoked_at ? [] : [{
+    actions: i => [{
+        label: '查看邀请码',
+        disabled: s.value.revealing,
+        run: () => void s.value.revealInvite(i.id)
+    }, inviteStatus(i, s.value.asOf) === '有效' ? {
         label: '撤销邀请',
         run: () => confirm(`撤销邀请 ${i.id}`, '撤销后不能再用于注册。', '确认撤销邀请', () => s.value.run(() => s.value.api.revoke(i.id), '邀请撤销已确认。'))
+    } : {
+        label: '删除记录',
+        run: () => confirm('删除邀请记录', `是否删除邀请 ${i.id}？${deletionWarning}`, '确认删除', () => s.value.deleteInvite(i.id))
     }],
     bulk: [{
-        label: '撤销所选邀请',
-        run: items => confirm('批量撤销邀请', '各项独立执行，已经撤销的条目跳过。', '确认撤销邀请', () => s.value.revokeSelected(items))
+        label: '撤销所选',
+        run: items => confirm('批量撤销邀请', '仅撤销仍有效的邀请，撤销后不能再用于注册。', '确认撤销邀请', () => s.value.revokeSelected(items))
+    }, {
+        label: '删除所选',
+        run: items => confirm('批量删除邀请记录', `已选择 ${items.length} 项，有效邀请将保留。${deletionWarning}`, '确认删除', () => s.value.deleteSelected(items))
     }]
 }));
 </script>
 
 <template>
   <template v-if="!s.loading && !s.writing">
-    <ElButton v-if="s.hasSecret && !secret" @click="secret=s.takeSecret()">显示一次性邀请码</ElButton>
+    <ElButton v-if="s.pendingDeletes.length" @click="retryDeletes">重试删除结果未知的记录（{{ s.pendingDeletes.length }}）</ElButton>
     <template v-if="!s.error">
-      <ElButton @click="inviting=true">创建邀请</ElButton>
+      <ElButton @click="clearSecret(); inviting=true">创建邀请</ElButton>
       <DataTable :options="invites"/>
     </template>
   </template>
-  <Dialog v-if="secret" :model-value="true" title="一次性邀请码" @close="clearSecret" @confirm="copySecret">
-    <div>一次性邀请码：<input class="invite-code" aria-label="一次性邀请码" :value="secret" :size="secret.length + 1"
+  <Dialog v-if="secret" :key="s.secretEpoch" :model-value="true" title="邀请码" @close="clearSecret" @confirm="copySecret">
+    <div>邀请码：<input class="invite-code" aria-label="邀请码" :value="secret" :size="secret.length + 1"
                           readonly autocomplete="off" :spellcheck="false"/></div>
     <template #footer>
       <ElButton type="primary" :disabled="copying" @click="copySecret">复制并关闭</ElButton>
     </template>
   </Dialog>
-  <Dialog v-model="inviting" title="创建邀请" @confirm="createInvite">
+  <Dialog v-if="inviting" v-model="inviting" title="创建邀请" @confirm="createInvite">
     <label>最多使用次数（1–10000）
       <ElInput v-model="count" aria-label="最多使用次数（1–10000）" inputmode="numeric" :maxlength="5"/>
     </label>

@@ -66,7 +66,7 @@ export class ApiClient {
     #epoch = 0;
     #reads = new Set<AbortController>();
 
-    constructor(origin: string, fetcher: typeof fetch = fetch, timeoutMs = 45_000) {
+    constructor(origin: string, fetcher: typeof fetch = fetch, timeoutMs = 15_000) {
         const parsed = new URL(origin);
         if (parsed.origin !== origin || parsed.protocol !== 'https:' || timeoutMs < 1 || timeoutMs > 60_000) throw new ApiError('local');
         this.origin = origin;
@@ -162,6 +162,7 @@ export class ApiClient {
                 signal: controller.signal
             });
             if (epoch !== this.#epoch) throw new ApiError(writing ? 'unknown' : 'stale');
+            controller.signal.throwIfAborted();
             if (!response.ok) {
                 if (method === 'HEAD') {
                     if (response.status === 401 && options.identity !== false && epoch === this.#epoch) this.onUnauthenticated();
@@ -178,6 +179,7 @@ export class ApiClient {
                     ? details.reason : '';
                 if (!/^[A-Z][A-Z0-9_]*$/u.test(code)) invalid();
                 if (epoch !== this.#epoch) throw new ApiError(writing ? 'unknown' : 'stale');
+                controller.signal.throwIfAborted();
                 if (response.status === 401 && code === 'UNAUTHENTICATED' && options.identity !== false && epoch === this.#epoch) this.onUnauthenticated();
                 throw new ApiError(writing && (response.status >= 500 || code === 'COMMIT_OUTCOME_UNKNOWN') ? 'unknown' : 'rejected', response.status, code, reason);
             }

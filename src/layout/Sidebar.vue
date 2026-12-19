@@ -28,7 +28,7 @@ const account = [{index: 'account', label: '账户资料'}, {index: 'password', 
 const admin = [{index: 'admin/users', label: '用户管理'}, {
     index: 'admin/invites',
     label: '邀请管理'
-}, {index: 'admin/space', label: '空间管理'}] as const;
+}, {index: 'admin/resources', label: '资源管理'}] as const;
 const items = computed(() => driveSection(props.route) ? spaces :
     props.route === 'transfers' || props.route === 'upload' ? uploads : account);
 const menu = ref<MenuInstance>();

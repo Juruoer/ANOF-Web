@@ -2,14 +2,14 @@
 import {watch, triggerRef, computed, ref, shallowRef, onMounted, onBeforeUnmount} from 'vue';
 import Dialog from '../../components/Dialog.vue';
 import UploadDialog from '../../components/upload/UploadDialog.vue';
-import {ElButton} from 'element-plus';
+import {ElButton, ElProgress} from 'element-plus';
 import {downloadFile} from '../../drive/download.ts';
 import DataTable from '../../components/DataTable.vue';
 import DriveOperationDialog from '../../components/drive/DriveOperationDialog.vue';
 import type {DriveOperation} from '../../components/drive/DriveOperationDialog.vue';
 import {dateText} from '../../components/table.ts';
 import type {TableOptions, RowAction} from '../../components/table.ts';
-import {formatBytes} from '../../components/quantity.ts';
+import {formatBytes, quotaPercent} from '../../components/quantity.ts';
 import {notify} from '../../components/notifications.ts';
 import {ApiError, describeFailure} from '../../api/errors.ts';
 import type {Sort} from '../../api/pagination.ts';
@@ -29,6 +29,8 @@ const rows = shallowRef<Upload[]>([]), local = shallowRef<RecordValue[]>([]), re
 const operation = shallowRef<DriveOperation | null>(null), repeat = shallowRef<Upload | null>(null),
     repeatTarget = shallowRef<Node>(), resumeRecord = shallowRef<RecordValue | null>(null),
     file = shallowRef<File | null>(null), working = ref(false);
+const hashed = ref<number | null>(0);
+let attempt = 0;
 const foreign = shallowRef(new Set<string>());
 watch(error, message => {
     if (message) notify(message, 'error');
@@ -132,7 +134,7 @@ onBeforeUnmount(() => {
     epoch++;
     controller.abort();
     unsubscribe();
-    file.value = null;
+    closeResume();
 });
 const item = (u: Upload) => store.value.progress.find(p => p.upload_id === u.id);
 
@@ -150,7 +152,7 @@ async function perform(action: () => Promise<unknown> | void) {
     try {
         await action();
     } catch (e) {
-        notify(e instanceof Error ? e.message : describeFailure(e), 'warning');
+        if (alive && !(e instanceof DOMException && e.name === 'AbortError')) notify(e instanceof ApiError ? describeFailure(e) : e instanceof Error ? e.message : describeFailure(e), 'warning');
     } finally {
         if (alive)
             void load();
@@ -167,15 +169,14 @@ function confirm(title: string, message: string, label: string, action: () => Pr
 }
 
 async function continueUpload(u: Upload) {
-    const current = await props.store.api.get(u.id, controller.signal);
-    if (current.state === 'FAILED' || current.state === 'EXPIRED') return reupload(current);
-    if (terminal(current.state)) await props.store.observeTerminal(current);
-    if (!['OPEN', 'CREATING'].includes(current.state)) throw Error(`${u.name}：当前状态为 ${current.state}，无法继续上传。`);
+    if (!alive || working.value || resumeRecord.value) return;
+    if (u.state === 'FAILED' || u.state === 'EXPIRED') return reupload(u);
+    if (terminal(u.state)) return props.store.observeTerminal(u);
     const job = props.store.queue.find(j => j.progress === item(u));
-    if (job) return props.store.continueJob(job);
+    if (job) return props.store.continueJob(job, controller.signal);
     const record = local.value.find(r => r.client_upload_id === u.client_upload_id);
     if (!record) throw Error('此任务不在当前页面管理，请在原页面操作。');
-    if (props.store.retained(record)) return props.store.continueRetained(record);
+    if (props.store.retained(record)) return props.store.continueRetained(record, controller.signal);
     resumeRecord.value = record;
     file.value = null;
 }
@@ -192,10 +193,7 @@ async function retarget(u: Upload) {
         name: u.name,
         label: '使用所选目录再次完成',
         spaces: spaces.filter(s => s.id === u.space_id),
-        action: async (name, target) => {
-            await props.store.retarget(r, target!, name);
-            await load();
-        }
+        action: (name, target) => perform(() => props.store.retarget(r, target!, name))
     };
 }
 
@@ -203,13 +201,15 @@ async function reupload(u: Upload) {
     const current = await props.store.api.get(u.id, controller.signal);
     if (!['FAILED', 'EXPIRED'].includes(current.state))
         throw Error(`${u.name}：重新上传需要失败或过期状态，实际为 ${current.state}。`);
+    if (!alive) return;
     await props.store.observeTerminal(current);
+    if (!alive) return;
     let target: Node | undefined;
     if (current.target_path.status === 'available') {
         try {
             target = await props.drive.node(current.parent_id, controller.signal);
         } catch {
-            notify('原目标不可用，请选择新目标或取消重传。', 'warning');
+            if (alive) notify('原目标不可用，请选择新目标或取消重传。', 'warning');
         }
     } else
         notify('原目标不可用，请选择新目标或取消重传。', 'warning');
@@ -343,44 +343,58 @@ function batch(action: 'start' | 'pause' | 'cancel') {
             return;
         }
         const results = await props.store.batchPage(selected, action);
-        notify(results.map(r => `${r.name}：${r.message}`).join('\n'));
+        if (alive) notify(results.map(r => `${r.name}：${r.message}`).join('\n'));
     });
 }
 
+function closeResume() {
+    attempt++;
+    if (file.value) props.store.discardSelection(file.value);
+    file.value = null;
+    resumeRecord.value = null;
+    working.value = false;
+    hashed.value = 0;
+}
+
 async function resume() {
-    if (!resumeRecord.value || !file.value || working.value)
-        return;
-    const r = resumeRecord.value, f = file.value;
+    if (!resumeRecord.value || !file.value || working.value) return;
+    const current = ++attempt;
     working.value = true;
+    hashed.value = 0;
     try {
-        await props.store.resume(r, f);
-        if (props.store.notice) return;
-        resumeRecord.value = null;
-        file.value = null;
+        const u = await props.store.resume(resumeRecord.value, file.value, {
+            signal: controller.signal,
+            progress: offset => { if (current === attempt) hashed.value = offset; }
+        });
+        if (!alive || current !== attempt) return;
+        closeResume();
+        if (terminal(u.state)) notify(`${u.name}：${status(u)}，无需继续上传。`, 'warning');
     } finally {
-        working.value = false;
-        void load();
+        if (current === attempt) working.value = false;
     }
 }
 
-function choose(event: Event) {
-    file.value = (event.target as HTMLInputElement).files?.[0] ?? null;
+function selectFile(next?: File) {
+    if (working.value || !next) return;
+    if (file.value) props.store.discardSelection(file.value);
+    file.value = next;
 }
 
-function drop(event: DragEvent) {
-    file.value = event.dataTransfer?.files[0] ?? null;
+function choose(event: Event) {
+    const input = event.target as HTMLInputElement;
+    selectFile(input.files?.[0]);
+    input.value = '';
 }
 
 const cleanupCandidate = computed(() => {
-    if (local.value.length < 64 && !store.value.notice.includes('记录已满')) return undefined;
+    if (local.value.length < 64 && !store.value.recordsFull) return undefined;
     return local.value.filter(r => terminal(r.state)).sort((a, b) => a.updated_at.localeCompare(b.updated_at))[0];
 });
 
 function clearRecord(r: RecordValue) {
     confirm('删除本地记录', `${r.name}：清除此浏览器的记录，服务器历史和文件将保留。`, '确认删除本地记录', async () => {
         await props.store.forget(r);
-        if (props.store.notice) return;
-        notify('本地记录已删除。');
+        if (alive) notify('本地记录已删除。');
     });
 }
 </script>
@@ -405,14 +419,21 @@ function clearRecord(r: RecordValue) {
     <DriveOperationDialog v-if="operation" :operation="operation" :drive="drive" @close="operation=null"/>
     <UploadDialog v-if="repeat" :drive="drive" :store="store" v-bind="repeatTarget?{fixed:repeatTarget}:{}"
                   :repeat="repeat" @close="repeat=null"/>
-    <Dialog :model-value="!!resumeRecord" title="继续上传" :busy="working" :confirm-disabled="!file"
-            @update:model-value="resumeRecord=null;file=null" @confirm="perform(resume)">
+    <Dialog v-if="resumeRecord" :model-value="true" title="继续上传" :busy="working" :confirm-disabled="!file"
+            @update:model-value="!working && closeResume()" @confirm="perform(resume)">
       <label>
         重新选择原文件
-        <input type="file" @change="choose"/>
+        <input type="file" :disabled="working" @change="choose"/>
       </label>
-      <div class="upload-drop" @dragover.prevent @drop.prevent="drop">拖放原文件到此处</div>
+      <div class="upload-drop" @dragover.prevent @drop.prevent="selectFile($event.dataTransfer?.files[0])">拖放原文件到此处</div>
       <p v-if="file">{{ file.name }}</p>
+      <template v-if="working">
+        <span v-if="hashed === null">正在核对服务器上传状态…</span>
+        <template v-else>
+          <span>正在校验文件，已校验 {{ formatBytes(String(hashed)) }} / {{ formatBytes(resumeRecord.size) }}</span>
+          <ElProgress :percentage="quotaPercent(String(hashed), resumeRecord.size)"/>
+        </template>
+      </template>
     </Dialog>
   </div>
 </template>

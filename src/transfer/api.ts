@@ -1,3 +1,4 @@
+import {ApiError} from '../api/errors.ts';
 import {myCapacity, myConcurrency, rates} from '../setting/policies.ts';
 import type {ApiClient, RequestOptions} from '../api/client.ts';
 import {id, invalid, keys, object, timestamp} from '../api/decode.ts';
@@ -8,7 +9,6 @@ import {bindUpload, head, size, upload} from './protocol.ts';
 import type {Binding, RecordValue, Upload} from './protocol.ts';
 // PATCH 覆盖服务端 body 300 秒 + response 60 秒及 15 秒传输余量；控制/读取不无限等待。
 export const PATCH_TIMEOUT = 375_000;
-export const CONTROL_TIMEOUT = 45_000;
 
 export class TransferApi {
     readonly client: ApiClient;
@@ -47,8 +47,22 @@ export class TransferApi {
     #reads = 0;
     #waiting: (() => void)[] = [];
     async #read<T>(path: string, options: RequestOptions<T>): Promise<T> {
-        if (this.#reads >= 2) await new Promise<void>(resolve => this.#waiting.push(resolve));
-        else this.#reads++;
+        if (this.#reads >= 2) {
+            const signal = options.signal;
+            signal?.throwIfAborted();
+            await new Promise<void>((resolve, reject) => {
+                const grant = () => {
+                    signal?.removeEventListener('abort', cancel);
+                    resolve();
+                };
+                const cancel = () => {
+                    this.#waiting = this.#waiting.filter(entry => entry !== grant);
+                    reject(new ApiError('cancelled'));
+                };
+                this.#waiting.push(grant);
+                signal?.addEventListener('abort', cancel, {once: true});
+            });
+        } else this.#reads++;
         try {
             return await this.client.request(path, options);
         } finally {
@@ -67,7 +81,7 @@ export class TransferApi {
     list(cursor?: string, signal?: AbortSignal, clientId?: string, sort?: Sort) {
         if (clientId && (cursor || sort)) invalid();
         return this.client.request(`/api/v1/uploads?${pageQuery(DEFAULT_PAGE_SIZE, cursor)}${clientId ? `&client_upload_id=${id(clientId)}` : sortQuery('uploads', sort)}`, {
-            status: 200, timeoutMs: CONTROL_TIMEOUT, ...(signal ? {signal} : {}), decode: v => {
+            status: 200, ...(signal ? {signal} : {}), decode: v => {
                 const p = boundedPage(v, x => this.#decode(x));
                 if (clientId && (p.items.length > 1 || p.next_cursor || p.items.some(u => u.client_upload_id !== clientId))) invalid();
                 return p;
@@ -79,7 +93,6 @@ export class TransferApi {
         return this.#read(`/api/v1/uploads/${id(uploadId)}`, {
             status: 200,
             signal,
-            timeoutMs: CONTROL_TIMEOUT,
             decode: v => {
                 const u = this.#decode(v);
                 if (u.id !== uploadId) invalid();
@@ -93,14 +106,13 @@ export class TransferApi {
             method: 'HEAD',
             status: 200,
             signal,
-            timeoutMs: CONTROL_TIMEOUT,
             decode: (_v, h) => head(h)
         });
     }
 
     create(r: RecordValue, signal: AbortSignal) {
         return this.#write('/api/v1/uploads', {
-            method: 'POST', status: [200, 201, 202], signal, timeoutMs: CONTROL_TIMEOUT,
+            method: 'POST', status: [200, 201, 202], signal,
             body: {
                 client_upload_id: r.client_upload_id,
                 space_id: r.space_id,
@@ -139,7 +151,6 @@ export class TransferApi {
         return this.#write(`/api/v1/uploads/${u.id}/complete`, {
             method: 'POST',
             status: [200, 202],
-            timeoutMs: CONTROL_TIMEOUT,
             signal,
             body: target ?? {},
             decode: (v, _h, status) => {
@@ -166,7 +177,6 @@ export class TransferApi {
             method: 'DELETE',
             status: 204,
             signal,
-            timeoutMs: CONTROL_TIMEOUT,
             decode: empty
         });
     }

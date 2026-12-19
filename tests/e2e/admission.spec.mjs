@@ -1,7 +1,9 @@
+import {countFileDigests} from './actions.mjs';
 import {test, expect, login} from './fixture.mjs';
 
 // Hold only body dispatch. Creation, capacity, cancellation and publication use the real server.
 async function holdBodies(page) {
+    await countFileDigests(page);
     await page.addInitScript(() => {
         const original = window.fetch;
         const waiting = new Map();
@@ -179,6 +181,7 @@ test.describe('rate-limited priority', () => {
         await page.evaluate(id => window.releaseUpload(id),id('queued-2.txt'));
         await expect.poll(() => page.evaluate(() => window.heldUploads())).toContain(id('b'));
         expect((await history(page)).find(u => u.name==='queued-2.txt').state).toBe('COMPLETED');
+        expect(await page.evaluate(() => window.hashRuns)).toBe(3);
     });
 });
 
@@ -213,4 +216,5 @@ test('admitted files keep FIFO across batches, pause, explicit resume and comple
     // All bytes were confirmed before pausing. Resume publishes without retransmission.
     await expect.poll(async () => (await history(page)).find(u => u.id===id(0)).state).toBe('COMPLETED');
     await running(3);
+    expect(await page.evaluate(() => window.hashRuns)).toBe(5);
 });

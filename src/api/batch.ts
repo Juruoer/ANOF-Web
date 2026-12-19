@@ -66,7 +66,7 @@ const rejectedCodes = new Set([
     'NODE_LIMIT_REACHED', 'RESTORE_TARGET_UNAVAILABLE', 'STORAGE_FULL', 'TEMPORARILY_UNAVAILABLE',
     'INTEGRITY_ERROR', 'INTERNAL_ERROR', 'QUERY_LIMIT_EXCEEDED'
 ]);
-const stopReasons: Record<string, string> = {
+export const stopReasons: Readonly<Record<string, string>> = {
     AUTHORIZATION_CHANGED: '权限发生变化', BUDGET_EXCEEDED: '执行预算已用尽',
     SERVICE_UNAVAILABLE: '服务暂不可用', COMMIT_OUTCOME_UNKNOWN: '前项提交结果未知'
 };
@@ -79,7 +79,8 @@ export function plainSuccess(row: Record<string, unknown>) {
 export function postBatch<K extends string, T extends object>(
     client: ApiClient, path: string, targetKey: K, items: ReadonlyArray<Record<K, string>>,
     success: (row: Record<string, unknown>, target: string, index: number) => T,
-    fields: {parent_id?: string; current_password?: string} = {}
+    fields: {parent_id?: string; current_password?: string} = {},
+    allowedRejections: ReadonlySet<string> = rejectedCodes
 ) {
     if (!items.length || items.length > 100) throw new ApiError('local');
     const targets = items.map(item => id(item[targetKey]));
@@ -102,7 +103,7 @@ export function postBatch<K extends string, T extends object>(
                 if (typeof code !== 'string') return invalid();
                 switch (outcome) {
                     case 'REJECTED':
-                        if (!rejectedCodes.has(code)) return invalid();
+                        if (!allowedRejections.has(code)) return invalid();
                         break;
                     case 'UNKNOWN':
                         if (code !== 'COMMIT_OUTCOME_UNKNOWN') return invalid();

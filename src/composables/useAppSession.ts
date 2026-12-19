@@ -1,6 +1,6 @@
 import {computed, onScopeDispose, ref, shallowRef} from 'vue';
 import {ApiClient} from '../api/client.ts';
-import {IdentityStore} from '../auth/store.ts';
+import {ACCOUNT_DISABLED, IdentityStore, INVALID_CREDENTIALS} from '../auth/store.ts';
 import {setProtectedAdmission} from '../auth/protected.ts';
 import {DriveApi} from '../drive/api.ts';
 import type {Quota} from '../drive/protocol.ts';
@@ -46,7 +46,7 @@ export function useAppSession() {
         if (blocked.value) transfers.pause();
         upload.value = next.user ? transfers.get(next.user) : null;
         if (next.notice && (next.notice !== previous.notice || next.epoch !== previous.epoch)) {
-            if (next.verification === 'failed' || next.notice === '用户名或密码错误。') notify(next.notice, 'error');
+            if (next.verification === 'failed' || next.notice === INVALID_CREDENTIALS || next.notice === ACCOUNT_DISABLED) notify(next.notice, 'error');
             else if (next.notice === '显示名称已更新。') notify(next.notice, 'success');
             else notify(next.notice);
         }

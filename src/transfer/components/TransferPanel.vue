@@ -5,6 +5,7 @@ import {ArrowDown, ArrowUp, Close, VideoPause, VideoPlay, Top, Upload} from '@el
 import OperationDialog from '../../components/OperationDialog.vue';
 import type {Operation} from '../../components/OperationDialog.vue';
 import {createUploadNotices} from '../upload-notices.ts';
+import {ApiError, describeFailure} from '../../api/errors.ts';
 import {notify} from '../../components/notifications.ts';
 import {formatBytes, quotaPercent} from '../../components/quantity.ts';
 import type {TransferStore, Progress} from '../store.ts';
@@ -70,11 +71,13 @@ const job = (p: Progress) => current.value?.queue.find(j => j.progress === p);
 async function perform(action: () => Promise<unknown> | void) {
     if (disabled.value)
         return;
+    const owner = current.value;
     try {
         await action();
     } catch (e) {
-        const message = e instanceof Error ? e.message : '操作未确认，请核对上传记录。';
-        if (message !== current.value?.notice) notify(message, 'warning');
+        if (e instanceof DOMException && e.name === 'AbortError') return;
+        if (owner && current.value === owner && !props.gated)
+            notify(e instanceof ApiError ? describeFailure(e) : e instanceof Error ? e.message : '操作未确认，请核对上传记录。', 'warning');
     }
 }
 

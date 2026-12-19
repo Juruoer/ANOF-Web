@@ -7,7 +7,7 @@ import {empty, user, validatePassword} from '../auth/protocol.ts';
 import type {CurrentUser} from '../auth/protocol.ts';
 import {DriveApi} from '../drive/api.ts';
 import {boundedPage} from '../drive/protocol.ts';
-import {adminUser, createdInvite, inputQuantity, invitePage, managedQuota, storage} from './protocol.ts';
+import {adminUser, createdInvite, hiddenInvite, inputQuantity, invitePage, managedQuota, revealedInvite, storage} from './protocol.ts';
 import type {AdminUser, ManagedQuota, QuotaTarget, Storage} from './protocol.ts';
 
 import {postBatch, plainSuccess} from '../api/batch.ts';
@@ -19,6 +19,11 @@ function userTargets(profiles: readonly AdminUser[]) {
         user_id: user.id, if_match: etag(tag, 'user', [user.id], user.revision)
     }));
 }
+
+const hideInviteRejections = new Set([
+    'INVITE_STILL_VALID', 'NOT_FOUND', 'UNAUTHENTICATED', 'FORBIDDEN',
+    'STORAGE_FULL', 'TEMPORARILY_UNAVAILABLE', 'INTEGRITY_ERROR', 'INTERNAL_ERROR'
+]);
 
 export class AdminApi {
     readonly client: ApiClient;
@@ -164,6 +169,25 @@ export class AdminApi {
                 return result;
             }
         });
+    }
+
+    revealInvite(inviteId: string, signal?: AbortSignal) {
+        return this.client.request(`/api/v1/admin/invites/${id(inviteId)}/reveal`, {
+            method: 'POST', status: 200, body: {}, ...(signal ? {signal} : {}),
+            decode: value => revealedInvite(value, inviteId)
+        });
+    }
+
+    hideInvite(inviteId: string) {
+        return this.client.request(`/api/v1/admin/invites/${id(inviteId)}/history`, {
+            method: 'PUT', status: 200, body: {hidden: true},
+            decode: value => hiddenInvite(value, inviteId)
+        });
+    }
+
+    hideInvites(ids: readonly string[]) {
+        return postBatch(this.client, '/api/v1/admin/invites/batch/hide', 'invite_id',
+            ids.map(invite_id => ({invite_id})), plainSuccess, {}, hideInviteRejections);
     }
 
     revoke(inviteId: string) {

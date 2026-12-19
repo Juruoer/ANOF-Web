@@ -33,6 +33,7 @@ export function describeFailure(error: unknown): string {
         UNAUTHENTICATED: '身份验证失败或会话已失效，请重新登录。',
         SESSION_LIMIT_REACHED: '活动会话已达上限，请先结束其他会话。',
         RATE_LIMITED: '请求过于频繁，请稍后再试。',
+        INVITE_STILL_VALID: '邀请仍有效，无法删除记录。',
         INVITE_UNAVAILABLE: '邀请不可用，请向管理员核实。',
         LOGIN_CONFLICT: '登录名已被使用，请选择其他登录名。',
         FORBIDDEN: '没有执行此操作的权限，或操作不符合当前账户限制。',

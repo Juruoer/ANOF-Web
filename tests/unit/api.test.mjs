@@ -46,9 +46,9 @@ test('pages and retained navigation have fixed bounds', () => {
   assert.deepEqual(window.pages.map((p) => p.items[0]), [4, 5, 6, 7, 8]);
   window.clear(); assert.equal(window.pages.length, 0);
   assert.equal(parseRoute('#/account'), 'account');
-  for (const route of ['private/files','public/files','private/trash','public/trash','admin/users','admin/invites','admin/space'])
+  for (const route of ['private/files','public/files','private/trash','public/trash','admin/users','admin/invites','admin/resources'])
     assert.equal(parseRoute('#/' + route), route);
-  for (const route of ['private','public','admin','files']) assert.equal(parseRoute('#/' + route), null);
+  for (const route of ['private','public','admin','admin/space','files']) assert.equal(parseRoute('#/' + route), null);
   assert.equal(parseRoute('#/login?password=secret'), null);
 });
 test('adapter uses relative URLs, Cookie credentials, CSRF marker and verbatim If-Match', async () => {

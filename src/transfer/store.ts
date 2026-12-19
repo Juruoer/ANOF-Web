@@ -1,10 +1,12 @@
 import {ApiError, describeFailure, RECONCILE} from '../api/errors.ts';
 import {currentUser} from '../auth/protocol.ts';
 import {validateName} from '../drive/protocol.ts';
-import {bindUpload, BLOCK, bound, FILE_LIMIT, matchHead, now, offsetNumber, terminal} from './protocol.ts';
+import {bindUpload, bound, FILE_LIMIT, matchHead, now, offsetNumber, terminal} from './protocol.ts';
 import type {Binding, RecordValue, Upload} from './protocol.ts';
 import type {TransferApi} from './api.ts';
 import {RecordsFull, type RecordStore} from './records.ts';
+import {UploadChunks} from './chunks.ts';
+import {checkResume, FileDigests} from './verification.ts';
 import type {HashFile} from './hash.ts';
 import type {LockRunner} from './locks.ts';
 
@@ -22,8 +24,8 @@ export interface Progress {
 }
 
 export interface Job {
+    chunks: UploadChunks;
     record?: RecordValue;
-    verified?: boolean;
     paused?: boolean;
     progress: Progress;
     file: File;
@@ -49,7 +51,7 @@ export class TransferStore {
     queue: Job[] = [];
     progress: Progress[] = [];
     revision = 0;
-    #work: Promise<void> = Promise.resolve();
+    #digests = new FileDigests();
     #scheduling = true;
     #preparing: {job: Job; controller: AbortController} | undefined;
     #running = new Map<Job, {controller: AbortController; done: Promise<void>; patching?: boolean}>();
@@ -57,7 +59,7 @@ export class TransferStore {
     #pumpController = new AbortController();
     #wake?: (() => void) | undefined;
     #limit = 1;
-    #chunk = BLOCK;
+    #rateCap = Infinity;
     #retry?: ReturnType<typeof setTimeout> | undefined;
     #blocked = '';
     #delay = 0;
@@ -70,7 +72,7 @@ export class TransferStore {
     #command = false;
     #batch = false;
     #lifetime = new AbortController();
-    #controlPending = false;
+    #controlPending: AbortController | undefined;
     #checkingPriority: Job | undefined;
     #channel: BroadcastChannel | null = null;
     #notifyTimer: ReturnType<typeof setTimeout> | undefined;
@@ -103,6 +105,8 @@ export class TransferStore {
     #release(key: string): void {
         this.#owners.get(key)?.();
         this.#owners.delete(key);
+        const file = this.#files.get(key);
+        if (file) this.#digests.forget(file);
         this.#files.delete(key);
     }
 
@@ -122,17 +126,14 @@ export class TransferStore {
 
     async continueFromPanel(item: Progress): Promise<void> {
         if (!item.upload_id) throw Error('缺少服务器上传编号。');
-        const u = await this.api.get(item.upload_id, this.#lifetime.signal);
-        if (this.#dead) return;
         const job = this.queue.find(j => j.progress === item);
-        if (u.state === 'EXPIRED' || u.state === 'FAILED' || (!job && !this.#files.has(u.client_upload_id))) {
-            this.requestFileFor = u;
-            window.location.hash = '/transfers';
-            this.#emit();
-            return;
-        }
-        if (job) await this.continueJob(job);
-        else await this.continueItem(item);
+        if (job) return this.continueJob(job);
+        if (item.client_upload_id && this.#files.has(item.client_upload_id)) return this.continueItem(item);
+        const u = await checkResume(this.#lifetime.signal, signal => this.api.get(item.upload_id!, signal));
+        if (this.#dead) return;
+        this.requestFileFor = u;
+        window.location.hash = '/transfers';
+        this.#emit();
     }
 
     #show(item: Progress): void {
@@ -146,11 +147,9 @@ export class TransferStore {
     }
 
     #files = new Map<string, File>();
-    #active: Progress | null = null;
 
     notice = '';
     phase = '等待操作';
-    hashed = 0;
     confirmed = '0';
     current: Upload | null = null;
     #controller = new AbortController();
@@ -208,6 +207,9 @@ export class TransferStore {
         this.records = records;
         this.hash = hash;
         this.lock = lock;
+        if (typeof document !== 'undefined') {
+            document.addEventListener('visibilitychange', () => this.#interruptSamples(), {signal: this.#lifetime.signal});
+        }
         if (typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined') {
             this.#channel = new BroadcastChannel(`anof-uploads|${api.binding.instance_id}|${api.binding.user_id}`);
             this.#channel.onmessage = ({data}) => {
@@ -229,14 +231,6 @@ export class TransferStore {
     }
 
     #emit(): void {
-        if (this.#active) {
-            this.#active.hashed = this.hashed;
-            this.#active.confirmed = this.confirmed;
-            this.#active.state = this.current?.state === 'COMPLETED' ? '上传完成' : this.current?.state === 'CANCELLED' ? '已取消' : this.current?.state === 'EXPIRED' ? '上传失败' : this.current?.state === 'FAILED' ? '上传失败' : this.busy && !this.#controller.signal.aborted ? (this.current ? '正在上传' : '正在准备') : '已暂停';
-            this.#active.terminal = !!this.current && terminal(this.current.state);
-            if (this.current)
-                this.#active.upload_id = this.current.id;
-        }
         if (!this.#dead)
             for (const fn of this.#listeners)
                 fn();
@@ -252,6 +246,7 @@ export class TransferStore {
             if (!Number.isSafeInteger(file.size) || BigInt(file.size) > FILE_LIMIT)
                 throw Error('单文件上限为 1 TiB。');
             return {
+                chunks: new UploadChunks(),
                 progress: {name: file.name, size: String(file.size), confirmed: '0', hashed: 0, state: '正在准备'},
                 file,
                 space_id: target.space_id,
@@ -280,11 +275,12 @@ export class TransferStore {
         return this.#files.has(r.client_upload_id);
     }
 
-    continueRetained(r: RecordValue): Promise<void> {
+    async continueRetained(r: RecordValue, signal = this.#lifetime.signal): Promise<void> {
         const file = this.#files.get(r.client_upload_id);
         if (!file)
             throw Error('请重新选择原文件。');
-        return this.resume(r, file);
+        const u = await this.resume(r, file, {signal});
+        if (terminal(u.state)) throw Error('上传任务已结束，请核对上传历史。');
     }
 
     get panelQueue(): Job[] {
@@ -312,36 +308,29 @@ export class TransferStore {
         // 先验证目标任务；失败不会中断当前文件。
         if (this.#controlPending)
             throw new ApiError('busy');
-        this.#controlPending = true;
+        const pending = new AbortController();
+        this.#controlPending = pending;
         this.#checkingPriority = job;
         this.#emit();
         try {
-            const controller = this.#lifetime;
-            const digest = await this.hash(job.file, controller.signal, () => {
-            });
-            if (this.#dead || !this.queue.includes(job) || digest !== job.record.sha256)
-                throw Error('原文件验证失败。');
-            const u = await this.api.get(job.record.upload_id!, controller.signal);
-            bindUpload(u, job.record);
-            matchHead(u, await this.api.head(u.id, controller.signal));
+            const u = await this.#verifyJob(job, pending.signal);
             if (!['OPEN', 'CREATING'].includes(u.state))
                 throw Error(`${job.name}：优先上传需要等待状态，实际为 ${u.state}。`);
             if (this.#running.has(job) || job.paused || !this.queue.includes(job))
                 throw Error('任务状态已改变，请重新核对。');
             if (!this.#scheduling || this.#dead) return;
-            job.verified = true;
             this.queue = [job, ...this.queue.filter(j => j !== job)];
             void this.start();
         } finally {
             this.#checkingPriority = undefined;
-            this.#controlPending = false;
+            this.#controlPending = undefined;
             this.#emit();
         }
     }
 
     pauseJob(job: Job): void {
+        job.chunks.interrupt();
         job.paused = true;
-        job.verified = false;
         job.progress.state = '已暂停';
         // Aborting fetch does not release the server's PATCH slot. Keep the
         // worker until its in-flight chunk is confirmed and saved.
@@ -350,7 +339,30 @@ export class TransferStore {
         this.#emit();
     }
 
-    async continueJob(job: Job): Promise<void> {
+    #checkResume(r: RecordValue, signal: AbortSignal) {
+        return checkResume(signal, async check => {
+            await this.#identity(check);
+            check.throwIfAborted();
+            if (!this.#pump && performance.now() >= this.#policyUntil) await this.#loadPolicy(check);
+            return this.#query(r, check);
+        });
+    }
+
+    async #verifyJob(job: Job, signal: AbortSignal): Promise<Upload> {
+        const r = job.record!;
+        const digest = await this.#digests.read(r.client_upload_id, job.file, this.hash, signal, () => {});
+        if (!this.queue.includes(job) || digest !== r.sha256) throw Error('原文件验证失败。');
+        const u = await this.#checkResume(r, signal);
+        signal.throwIfAborted();
+        if (!this.queue.includes(job)) throw Error('任务状态已改变，请重新核对。');
+        if (terminal(u.state)) await this.lock(r, async () => {
+            signal.throwIfAborted();
+            await this.#save(r, u);
+        });
+        return u;
+    }
+
+    async continueJob(job: Job, signal = this.#lifetime.signal): Promise<void> {
         if (!job.record) {
             if (job.progress.client_upload_id)
                 throw Error('尚未确认服务器接纳，请核对本地记录。');
@@ -363,28 +375,23 @@ export class TransferStore {
             throw Error('继续上传需要已暂停的任务。');
         if (this.#controlPending)
             throw new ApiError('busy');
-        this.#controlPending = true;
+        const pending = new AbortController();
+        this.#controlPending = pending;
         try {
             await this.#running.get(job)?.done;
-            const digest = await this.hash(job.file, this.#lifetime.signal, () => {
-            });
-            if (this.#dead || !this.queue.includes(job) || digest !== job.record.sha256)
-                throw Error('原文件验证失败。');
-            const u = await this.api.get(job.record.upload_id!, this.#lifetime.signal);
-            bindUpload(u, job.record);
-            matchHead(u, await this.api.head(u.id, this.#lifetime.signal));
+            const u = await this.#verifyJob(job, AbortSignal.any([signal, pending.signal]));
             if (!['OPEN', 'CREATING'].includes(u.state))
                 throw Error(`${job.name}：继续上传需要可续传状态，实际为 ${u.state}。`);
             // Continuing a paused file joins the tail. Only priority may displace a running job.
             this.queue = [...this.queue.filter(j => j !== job), job];
+            job.chunks = new UploadChunks();
             job.paused = false;
-            job.verified = true;
             job.progress.state = '等待上传';
             this.#scheduling = true;
             this.#emit();
             void this.start();
         } finally {
-            this.#controlPending = false;
+            this.#controlPending = undefined;
         }
     }
 
@@ -398,7 +405,7 @@ export class TransferStore {
             this.removePending(job);
             return;
         }
-        if (this.#command || this.#controlBusy && this.#active !== item)
+        if (this.#command || this.#controlBusy)
             throw new ApiError('busy');
         this.#command = true;
         try {
@@ -406,12 +413,8 @@ export class TransferStore {
             if (owned) {
                 this.pauseJob(owned);
                 await this.#running.get(owned)?.done;
-            } else if (this.#active === item) {
-                this.#controller.abort();
-                await this.#work;
             }
-            if (!await this.#hideServer(item.upload_id, true))
-                throw Error(this.notice || '取消未确认。');
+            await this.hideServer(item.upload_id, true);
             this.queue = this.queue.filter(j => j.progress !== item);
             this.#files.delete(item.client_upload_id!);
             item.terminal = true;
@@ -501,12 +504,7 @@ export class TransferStore {
     }
 
     async hideServer(uploadId: string, cancelFirst = false): Promise<void> {
-        await this.#hideServer(uploadId, cancelFirst);
-    }
-
-    async #hideServer(uploadId: string, cancelFirst: boolean): Promise<boolean> {
-        let hidden = false;
-        await this.#run(async (signal) => {
+        await this.#control(async (signal) => {
             let u = await this.api.get(uploadId, signal);
             await this.lock({...this.api.binding, client_upload_id: u.client_upload_id}, async () => {
                 if (cancelFirst && (await this.foreignOwners([u.client_upload_id])).has(u.client_upload_id))
@@ -547,16 +545,14 @@ export class TransferStore {
                     if (!checked.history_hidden_at)
                         throw error;
                 }
-                hidden = true;
                 this.notice = cancelFirst ? '上传任务已取消' : '历史记录已隐藏。';
                 this.#notify();
             });
         });
-        return hidden;
     }
 
     isActive(item: Progress): boolean {
-        return this.#active === item || [...this.#running.keys()].some(j => j.progress === item);
+        return [...this.#running.keys()].some(j => j.progress === item);
     }
 
     get pending(): boolean {
@@ -579,7 +575,6 @@ export class TransferStore {
         for (const job of this.queue) {
             if (!job.record) continue;
             job.paused = true;
-            job.verified = false;
             job.progress.state = '已暂停';
         }
         this.#controller.abort();
@@ -588,8 +583,10 @@ export class TransferStore {
     }
 
     #stop(): void {
+        this.#interruptSamples();
         this.#scheduling = false;
         this.#unblock();
+        this.#controlPending?.abort();
         this.#pumpController.abort();
         for (const task of this.#running.values()) task.controller.abort();
         this.#wake?.();
@@ -604,7 +601,7 @@ export class TransferStore {
         this.#controller.abort();
         this.queue = [];
         this.progress = [];
-        this.#active = null;
+        this.#digests = new FileDigests();
         for (const key of this.#owners.keys()) this.#release(key);
         this.#files.clear();
         this.current = null;
@@ -642,7 +639,7 @@ export class TransferStore {
         if (u)
             this.#notify();
         const job = this.queue.find(j => j.progress.client_upload_id === next.client_upload_id);
-        if (u && (job || this.#active) && saved?.state !== u.state && r.state !== u.state) {
+        if (u && job && saved?.state !== u.state && r.state !== u.state) {
             if (u.state === 'COMPLETED')
                 this.#outcome(u.name, 'success');
             else if (u.state === 'FAILED' || u.state === 'EXPIRED')
@@ -675,14 +672,15 @@ export class TransferStore {
         return next;
     }
 
-    #reflect(r: RecordValue, u: Upload): void {
-        if (!this.#running.size || this.#active?.client_upload_id === r.client_upload_id) {
+    #reflect(u: Upload): void {
+        if (this.#running.size <= 1) {
             this.current = u;
             this.confirmed = u.offset;
         }
     }
 
-    async #read(r: RecordValue, signal: AbortSignal): Promise<Upload> {
+    async #query(r: RecordValue, signal: AbortSignal): Promise<Upload> {
+        signal.throwIfAborted();
         if (!bound(r, this.api.binding))
             throw Error('恢复记录不属于当前身份。');
         let u: Upload;
@@ -694,42 +692,45 @@ export class TransferStore {
                 throw Error('未找到创建结果；不会自动重发或生成替代上传。请核对服务器列表。');
             u = p.items[0]!;
         }
+        signal.throwIfAborted();
         bindUpload(u, r);
         matchHead(u, await this.api.head(u.id, signal));
-        this.#reflect(r, u);
+        signal.throwIfAborted();
+        return u;
+    }
+
+    async #read(r: RecordValue, signal: AbortSignal): Promise<Upload> {
+        const u = await this.#query(r, signal);
+        this.#reflect(u);
         this.#emit();
         return u;
     }
 
-    #run(action: (signal: AbortSignal) => Promise<void>): Promise<void> {
-        if (this.#controlBusy || this.#dead)
-            return Promise.reject(new ApiError('busy'));
-        this.#work = this.#execute(action);
-        return this.#work;
+    async #run(action: (signal: AbortSignal) => Promise<void>): Promise<void> {
+        try {
+            await this.#control(action);
+        } catch (error) {
+            if (this.#dead || this.#controller.signal.aborted) return;
+            this.notice = error instanceof ApiError ? describeFailure(error) : error instanceof Error ? error.message : '传输失败，请核对。';
+            this.#emit();
+        }
     }
 
-    async #execute(action: (signal: AbortSignal) => Promise<void>): Promise<void> {
-        if (this.#controlBusy || this.#dead)
-            throw new ApiError('busy');
+    async #control<T>(action: (signal: AbortSignal) => Promise<T>, verifyIdentity = true): Promise<T> {
+        if (this.#controlBusy || this.#dead) throw new ApiError('busy');
         this.#controlBusy = true;
         this.notice = '';
         this.#controller = new AbortController();
         const signal = this.#controller.signal;
         this.#emit();
         try {
-            await this.#identity(signal);
+            if (verifyIdentity) await this.#identity(signal);
             signal.throwIfAborted();
-            await action(signal);
-        } catch (error) {
-            if (!signal.aborted)
-                this.notice = error instanceof ApiError ? describeFailure(error) : error instanceof Error ? error.message : '传输失败，请核对。';
-            if (!signal.aborted && this.#active && !this.#active.terminal)
-                this.#outcome(this.#active.name, 'warning');
+            return await action(signal);
         } finally {
             this.revision++;
             this.#controlBusy = false;
             this.#emit();
-            this.#active = null;
             this.#wake?.();
         }
     }
@@ -751,6 +752,10 @@ export class TransferStore {
         clearTimeout(this.#retry);
         this.#retry = undefined;
         this.#blocked = '';
+    }
+
+    get recordsFull(): boolean {
+        return this.#blocked === 'LOCAL';
     }
 
     get capacityNotice(): string {
@@ -779,14 +784,20 @@ export class TransferStore {
         return this.#refreshPolicy;
     }
 
+    #interruptSamples(): void {
+        for (const job of this.#running.keys()) job.chunks.interrupt();
+    }
+
     async #loadPolicy(signal: AbortSignal): Promise<void> {
         const policy = await this.api.policy(signal).catch(() => ({limit: 1, rate: 0}));
         signal.throwIfAborted();
         const increased = policy.limit > this.#limit;
-        this.#limit = policy.limit;
-        this.#policyUntil = performance.now() + 15000;
         // Budget at most four seconds of the account's shared rate per chunk.
-        this.#chunk = policy.rate ? Math.min(BLOCK, Math.floor(policy.rate * 1024 * 4 / policy.limit)) : BLOCK;
+        const rateCap = policy.rate ? Math.floor(policy.rate * 1024 * 4 / policy.limit) : Infinity;
+        if (this.#limit !== policy.limit || this.#rateCap !== rateCap) this.#interruptSamples();
+        this.#limit = policy.limit;
+        this.#rateCap = rateCap;
+        this.#policyUntil = performance.now() + 15000;
         // A worker may be the only caller refreshing policy while the pump sleeps.
         if (increased) {
             if (this.#preparing) this.#dispatch();
@@ -818,10 +829,10 @@ export class TransferStore {
 
     async #drain(signal: AbortSignal): Promise<void> {
         await this.#identity(signal);
-        await this.#policy(signal);
+        if (performance.now() >= this.#policyUntil) await this.#policy(signal);
         let slots = 0;
         while (this.#scheduling) {
-            if (this.#command || this.#batch || this.#active) {
+            if (this.#command || this.#batch) {
                 await new Promise<void>(resolve => { this.#wake = resolve; });
                 this.#wake = undefined;
                 continue;
@@ -864,7 +875,7 @@ export class TransferStore {
     }
 
     #dispatch(): void {
-        if (this.#dead || !this.#scheduling || this.#command || this.#batch || this.#active) return;
+        if (this.#dead || !this.#scheduling || this.#command || this.#batch) return;
         for (const job of this.queue) {
             if (this.#running.size >= this.#limit) break;
             if (!job.record || job.paused || this.#preparing?.job === job || this.#running.has(job)) continue;
@@ -888,14 +899,13 @@ export class TransferStore {
         try {
             await this.lock(job.record!, async () => {
                 signal.throwIfAborted();
-                if (!job.verified) {
-                    const sha = await this.hash(job.file, signal, n => { job.progress.hashed = n; });
-                    if (sha !== job.record!.sha256) throw Error('原文件验证失败。');
-                }
+                const sha = await this.#digests.read(job.record!.client_upload_id, job.file, this.hash, signal,
+                    n => { job.progress.hashed = n; });
+                if (sha !== job.record!.sha256) throw Error('原文件验证失败。');
                 try {
                     const u = await this.#read(job.record!, signal);
                     const saved = await this.#save(job.record!, u);
-                    await this.#continue(saved, u, job.file, signal);
+                    await this.#continue(saved, u, job, signal);
                 } catch (e) {
                     await this.#reconcileFailure(job.record!, signal);
                     throw e;
@@ -913,7 +923,7 @@ export class TransferStore {
         let attempted = false;
         try {
             await this.lock(key, async () => {
-                const sha256 = await this.hash(job.file, signal, n => { job.progress.hashed = n; });
+                const sha256 = await this.#digests.read(key.client_upload_id, job.file, this.hash, signal, n => { job.progress.hashed = n; });
                 signal.throwIfAborted();
                 if (!this.queue.includes(job)) return;
                 const time = now();
@@ -940,7 +950,6 @@ export class TransferStore {
                     attempted = true;
                     const u = await this.api.create(r, signal);
                     job.record = await this.#save(r, u);
-                    job.verified = true;
                     job.progress.upload_id = u.id;
                     job.progress.state = '等待上传';
                 } catch (e) {
@@ -983,65 +992,70 @@ export class TransferStore {
         }
     }
 
-    async resume(r: RecordValue, file: File): Promise<void> {
-        if (this.queue.some(j => j.progress.client_upload_id === r.client_upload_id && !j.paused))
-            throw Error('当前文件已在上传队列中。');
-        this.#scheduling = true;
-        await this.#run(signal => this.lock(r, async () => {
-            this.current = null;
-            this.confirmed = '0';
-            this.hashed = 0;
-            this.#active = this.progress.find(p => p.client_upload_id === r.client_upload_id) ?? {
-                client_upload_id: r.client_upload_id,
-                name: r.name,
-                size: r.size,
-                confirmed: '0',
-                hashed: 0,
-                state: '等待核对'
-            };
-
-            if (!bound(r, this.api.binding))
-                throw Error('恢复记录不属于当前身份。');
-            if (String(file.size) !== r.size)
-                throw Error('重新选择的文件长度不同，拒绝恢复。');
-            if (!this.#pump) await this.#policy(signal);
-            this.phase = '正在重新计算完整 SHA-256';
-            this.hashed = 0;
-            this.#emit();
-            const sha = await this.hash(file, signal, n => {
-                this.hashed = n;
-                this.#emit();
-            });
-            if (sha !== r.sha256)
-                throw Error('重新选择的文件摘要不同，拒绝恢复。');
-            signal.throwIfAborted();
-            try {
-                const u = await this.#read(r, signal);
-                if (!terminal(u.state)) {
-                    await this.#own(r.client_upload_id);
-                    this.#files.set(r.client_upload_id, file);
-                }
-                this.#active.upload_id = u.id;
-                this.#show(this.#active);
-                const saved = await this.#save(r, u);
-                if (this.#pump && (u.state === 'OPEN' || u.state === 'CREATING')) {
-                    const progress = this.#active;
-                    this.#active = null;
-                    progress.state = '等待上传';
-                    progress.confirmed = u.offset;
-                    this.queue = this.queue.filter(j => j.progress !== progress);
-                    this.queue.push({record: saved, file, progress, name: r.name, space_id: r.space_id,
-                        parent_id: r.parent_id, verified: true});
-                } else await this.#continue(saved, u, file, signal);
-            } catch (error) {
-                await this.#reconcileFailure(r, signal);
-                throw error;
-            }
-        }));
+    discardSelection(file: File): void {
+        if (![...this.#files.values()].includes(file)) this.#digests.forget(file);
     }
 
-    async #patch(job: Job | undefined, u: Upload, body: Blob, signal: AbortSignal): Promise<string> {
-        const worker = job && this.#running.get(job);
+    async resume(r: RecordValue, file: File, options: {
+        signal?: AbortSignal;
+        progress?: (offset: number | null) => void;
+    } = {}): Promise<Upload> {
+        const key = r.client_upload_id;
+        if (!bound(r, this.api.binding)) throw Error('恢复记录不属于当前身份。');
+        if (String(file.size) !== r.size) throw Error('重新选择的文件长度不同，拒绝恢复。');
+        const previous = this.queue.find(job => job.progress.client_upload_id === key);
+        if (previous && !previous.paused) throw Error('当前文件已在上传队列中。');
+
+        return this.#control(async control => {
+            const signal = options.signal ? AbortSignal.any([control, options.signal]) : control;
+            if (previous) await this.#running.get(previous)?.done;
+            signal.throwIfAborted();
+            const owned = this.#owners.has(key);
+            let handedOff = false;
+            try {
+                const {u, saved} = await this.lock(r, async () => {
+                    signal.throwIfAborted();
+                    const sha = await this.#digests.read(key, file, this.hash, signal, n => {
+                        if (!signal.aborted) options.progress?.(n);
+                    });
+                    signal.throwIfAborted();
+                    if (sha !== r.sha256) throw Error('重新选择的文件摘要不同，拒绝恢复。');
+                    options.progress?.(null);
+                    const u = await this.#checkResume(r, signal);
+                    signal.throwIfAborted();
+                    if (!terminal(u.state)) await this.#own(key);
+                    signal.throwIfAborted();
+                    const saved = await this.#save(r, u);
+                    return {u, saved};
+                });
+                // Dispatch only after the record lock has been released.
+                signal.throwIfAborted();
+                if (terminal(u.state)) {
+                    this.#reflect(u);
+                    this.phase = u.result_deleted_at ? '历史结果已删除，不会重新上传' : `上传已终止：${u.state}`;
+                    return u;
+                }
+                const progress = this.progress.find(p => p.client_upload_id === key) ?? {
+                    client_upload_id: key, name: u.name, size: u.length, hashed: file.size,
+                    confirmed: u.offset, state: '等待上传'
+                };
+                Object.assign(progress, {upload_id: u.id, confirmed: u.offset, state: '等待上传', hashed: file.size});
+                this.#files.set(key, file);
+                this.#show(progress);
+                this.queue = this.queue.filter(job => job.progress.client_upload_id !== key);
+                this.queue.push({chunks: new UploadChunks(), record: saved, file, progress, name: u.name, space_id: u.space_id, parent_id: u.parent_id});
+                handedOff = true;
+                this.#scheduling = true;
+                void this.start();
+                return u;
+            } finally {
+                if (!handedOff && !owned && this.#owners.has(key)) this.#release(key);
+            }
+        }, false);
+    }
+
+    async #patch(job: Job, u: Upload, body: Blob, signal: AbortSignal): Promise<string> {
+        const worker = this.#running.get(job);
         if (worker) worker.patching = true;
         try {
             return await this.api.patch(u, body, signal);
@@ -1050,9 +1064,10 @@ export class TransferStore {
         }
     }
 
-    async #continue(r: RecordValue, initial: Upload, file: File, signal: AbortSignal): Promise<void> {
+    async #continue(r: RecordValue, initial: Upload, job: Job, signal: AbortSignal): Promise<void> {
+        const {file, chunks} = job;
         let u = initial;
-        this.#reflect(r, u);
+        this.#reflect(u);
         this.#emit();
         let retries = 0;
         if (u.state === 'OPEN') {
@@ -1066,14 +1081,15 @@ export class TransferStore {
                 // The first limit eligible jobs own the slots. Promoting one file
                 // pushes the last slot holder to the front of the waiting queue.
                 const eligible = this.queue.filter(j => j.record && !j.paused);
-                const index = eligible.findIndex(j => j.record?.upload_id === u.id);
+                const index = eligible.indexOf(job);
+                if (index < 0) return;
                 if (index >= this.#limit) {
-                    eligible[index]!.progress.state = '等待上传';
+                    chunks.interrupt();
+                    job.progress.state = '等待上传';
                     return;
                 }
-                const job = eligible[index];
                 const start = offsetNumber(u.offset);
-                const end = Math.min(start + this.#chunk, start + u.max_patch_bytes, file.size);
+                const end = start + chunks.begin(file.size - start, u.max_patch_bytes, this.#rateCap);
                 r = await this.#save({...r, state: 'UNCERTAIN'});
                 signal.throwIfAborted();
                 this.phase = '正在发送分块（以服务器确认偏移为准）';
@@ -1083,25 +1099,41 @@ export class TransferStore {
                     u = {...u, offset};
                     retries = 0;
                 } catch (e) {
-                    if (job?.paused || !(e instanceof ApiError) || retries >= 3) throw e;
+                    chunks.interrupt();
+                    if (!signal.aborted && (!(e instanceof ApiError) || e.kind === 'unknown')) {
+                        // A fetch failure can mean that the backing file has changed.
+                        try {
+                            await file.slice(start, start + 1).arrayBuffer();
+                        } catch {
+                            this.#digests.forget(file);
+                            this.#release(r.client_upload_id);
+                            this.queue = this.queue.filter(j => j !== job);
+                            throw Error('原文件无法读取，请重新选择文件。');
+                        }
+                    }
+                    if (job.paused || !(e instanceof ApiError) || retries >= 3) throw e;
                     const limited = e.status === 429 && e.code === 'UPLOAD_CONCURRENCY_LIMIT_REACHED';
                     const busy = e.status === 409 && e.code === 'UPLOAD_BUSY';
                     const unavailable = e.status === 503 && e.code === 'TEMPORARILY_UNAVAILABLE';
                     if (!limited && !busy && !unavailable) throw e;
                     // A previous PATCH can still occupy its server slot during handoff.
                     // Reconcile and try that slot once before reducing parallelism.
-                    if (limited && retries > 0) this.#limit = Math.max(1, this.#limit - 1);
+                    if (limited && retries > 0 && this.#limit > 1) {
+                        this.#limit--;
+                        this.#interruptSamples();
+                    }
                     await wait(500 * 2 ** retries++, signal);
                     u = await this.#read(r, signal);
                     r = await this.#save(r, u);
                     if (u.state !== 'OPEN') return;
                     continue;
                 }
-                this.#reflect(r, u);
                 r = await this.#save(r, u);
+                if (!signal.aborted && !job.paused) chunks.confirmed();
+                this.#reflect(u);
                 this.#emit();
                 // A pause on the final chunk must also defer publication.
-                if (job?.paused) return;
+                if (job.paused) return;
             }
             signal.throwIfAborted();
             r = await this.#save({...r, state: 'UNCERTAIN'});
@@ -1113,7 +1145,7 @@ export class TransferStore {
         const checked = await this.#poll(r, u, signal);
         if (creating && checked?.state === 'OPEN') {
             const saved = await this.#save(r, checked);
-            await this.#continue(saved, checked, file, signal);
+            await this.#continue(saved, checked, job, signal);
         }
     }
 
@@ -1122,7 +1154,6 @@ export class TransferStore {
         const deadline = performance.now() + 60000;
         for (let attempt = 0; (['CREATING', 'VERIFYING', 'COMMITTING'].includes(u.state) || (u.state === 'READY' && u.last_error === null)) && attempt < 20 && performance.now() < deadline; attempt++) {
             this.phase = '服务器已接纳，尚未确认上传';
-            if (this.#active?.client_upload_id === r.client_upload_id) this.current = u;
             this.#emit();
             await wait(500, signal);
             const remaining = Math.max(1, Math.floor(deadline - performance.now()));
@@ -1130,7 +1161,7 @@ export class TransferStore {
             bindUpload(u, r);
             r = await this.#save(r, u);
         }
-        this.#reflect(r, u);
+        this.#reflect(u);
         if (u.state === 'READY' && u.last_error)
             this.#outcome(u.name, 'error');
         this.phase = u.state === 'COMPLETED' ? (u.result_deleted_at ? '历史结果已删除，不会重新上传' : '上传已确认') : u.state === 'READY' && u.last_error !== null ? '等待用户选择目标并明确再次完成' : terminal(u.state) ? `上传已终止：${u.state}` : '仍待服务器处理，请稍后明确检查';
@@ -1184,7 +1215,7 @@ export class TransferStore {
         space_id: string;
         id: string;
     }, name: string): Promise<void> {
-        return this.#run(signal => this.lock(r, async () => {
+        return this.#control(signal => this.lock(r, async () => {
             if (target.space_id !== r.space_id)
                 throw Error('完成目标必须位于原空间。');
             const u = await this.#read(r, signal);
@@ -1246,7 +1277,7 @@ export class TransferStore {
     }
 
     forget(r: RecordValue): Promise<void> {
-        return this.#run(() => this.lock(r, async () => {
+        return this.#control(() => this.lock(r, async () => {
             if ((await this.foreignOwners([r.client_upload_id])).has(r.client_upload_id))
                 throw Error('无法操作，上传项目位于其他页面。');
             await this.records.remove(r);

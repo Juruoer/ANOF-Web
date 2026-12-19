@@ -12,7 +12,7 @@ import PasswordView from '../setting/views/PasswordView.vue';
 import CapacityView from '../setting/views/CapacityView.vue';
 import UsersView from '../setting/views/admin/UsersView.vue';
 import InvitesView from '../setting/views/admin/InvitesView.vue';
-import SpaceView from '../setting/views/admin/SpaceView.vue';
+import ResourcesView from '../setting/views/admin/ResourcesView.vue';
 import UploadHistoryView from '../transfer/views/UploadHistoryView.vue';
 import UploadView from '../transfer/views/UploadView.vue';
 import {useDrivePages} from '../drive/page.ts';
@@ -39,7 +39,7 @@ const pageTitles = {
     capacity: '容量使用',
     'admin/users': '用户管理',
     'admin/invites': '邀请管理',
-    'admin/space': '空间管理',
+    'admin/resources': '资源管理',
 } as const satisfies Record<Route, string>;
 const route = computed(() => props.app.page?.route ?? null);
 const files = useDrivePages(() => props.app.drive, () => drive.value);
@@ -89,11 +89,11 @@ function guard(event: Event) {
 <template>
   <div class="workspace">
     <div class="identity-feedback">
-      <button v-if="app.state.verification==='failed'||app.state.notice.includes('未确认服务端撤销')"
+      <button v-if="app.state.verification==='failed'||app.state.logoutUnconfirmed"
               :disabled="app.state.busy||app.identity.checking" @click="app.identity.refresh()">重新核对身份
       </button>
     </div>
-    <button v-if="app.state.phase!=='authenticated'&&app.state.notice.includes('未确认服务端撤销')"
+    <button v-if="app.state.phase!=='authenticated'&&app.state.logoutUnconfirmed"
             @click="emit('logout')">再次发起登出
     </button>
     <main ref="content" class="workspace-content" :aria-busy="app.blocked">
@@ -120,8 +120,8 @@ function guard(event: Event) {
           <template #invites="bindings">
             <InvitesView v-bind="bindings"/>
           </template>
-          <template #space="bindings">
-            <SpaceView v-bind="bindings"/>
+          <template #resources="bindings">
+            <ResourcesView v-bind="bindings"/>
           </template>
         </AdminView>
       </section>

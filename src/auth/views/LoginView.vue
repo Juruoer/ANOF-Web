@@ -2,7 +2,7 @@
 import AuthFooter from '../components/AuthFooter.vue';
 import AccountField from '../../components/account/AccountField.vue';
 import AccountForm from '../../components/account/AccountForm.vue';
-import type {IdentityStore} from '../store.ts';
+import {INVALID_CREDENTIALS, type IdentityStore} from '../store.ts';
 import {useAccountForm} from '../useAccountForm.ts';
 import {validateLogin, validatePassword} from '../protocol.ts';
 
@@ -15,7 +15,7 @@ function validate(): string[] {
         validatePassword(values.password);
         return [];
     } catch {
-        return ['用户名或密码错误。'];
+        return [INVALID_CREDENTIALS];
     }
 }
 

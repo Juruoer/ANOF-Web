@@ -37,7 +37,7 @@ async function save() {
         if (signal.aborted) return;
         if (failure) notify(failure, 'error');
         else {
-            notify(user ? '用户资源已更新。' : '实例默认速率已更新。', 'success');
+            notify(user ? '用户资源已更新。' : '用户默认速率已更新。', 'success');
             emit('close');
         }
     } catch (error) {
@@ -49,7 +49,7 @@ async function save() {
 </script>
 
 <template>
-  <Dialog :model-value="true" :title="user ? '资源管理 · ' + user.login : '修改实例默认速率'"
+  <Dialog :model-value="true" :title="user ? '资源管理 · ' + user.login : '修改用户默认速率'"
           :busy="saving" :confirm-disabled="!sections.some(changed) || sections.some(s => s.blocked)"
           @close="controller.abort(); emit('close')" @confirm="save">
     <div v-if="!sections.length">正在读取配置…</div>

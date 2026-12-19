@@ -1,14 +1,14 @@
-import {selectionReport, validateSelection} from '../api/batch.ts';
+import {selectionReport, stopReasons, validateSelection} from '../api/batch.ts';
 import type {Sort} from '../api/pagination.ts';
-import {ApiError, CONFLICT, describeFailure, RECONCILE} from '../api/errors.ts';
+import {ApiError, CONFLICT, describeFailure} from '../api/errors.ts';
 import type {User} from '../auth/protocol.ts';
 import type {AdminApi} from './api.ts';
-import type {AdminUser, Invite, ManagedQuota, Storage} from './protocol.ts';
+import {inviteStatus, type AdminUser, type Invite, type ManagedQuota, type Storage} from './protocol.ts';
 
 export type AdminRoute =
     { kind: 'users' }
     | { kind: 'invites' }
-    | { kind: 'space' }
+    | { kind: 'resources' }
     | { kind: 'user'; user: string }
     | { kind: 'privateQuota'; user: string }
     | { kind: 'contributionQuota'; user: string };
@@ -42,7 +42,8 @@ export class AdminStore {
     #alive = true;
     #controller = new AbortController();
     #secret = '';
-    #secretId: string | null = null;
+    #reveal: AbortController | undefined;
+    #pendingDeletes = new Set<string>();
     #secretEpoch = 0;
     #secretTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -50,25 +51,33 @@ export class AdminStore {
         this.api = api;
     }
 
-    get hasSecret(): boolean {
-        return this.#secret !== '';
+    get secret(): string {
+        return this.#secret;
     }
 
-    get secretId(): string | null {
-        return this.#secretId;
+    get secretEpoch(): number {
+        return this.#secretEpoch;
     }
 
-    takeSecret(): string {
-        if (!this.#alive || this.loading || this.writing) return '';
-        const secret = this.#secret;
-        this.#secret = '';
-        return secret;
+    get revealing(): boolean {
+        return !!this.#reveal;
+    }
+
+    get pendingDeletes(): string[] {
+        return [...this.#pendingDeletes].slice(0, 100);
+    }
+
+    #showSecret(token: string): void {
+        this.#secret = token;
+        this.#secretTimer = setTimeout(() => this.clearSecret(), 120_000);
+        this.onChange();
     }
 
     clearSecret(notify = true): void {
         this.#secretEpoch++;
         this.#secret = '';
-        this.#secretId = null;
+        this.#reveal?.abort();
+        this.#reveal = undefined;
         clearTimeout(this.#secretTimer);
         this.#secretTimer = undefined;
         if (notify && this.#alive) this.onChange();
@@ -85,6 +94,7 @@ export class AdminStore {
 
     destroy(): void {
         this.#alive = false;
+        this.#pendingDeletes.clear();
         this.#epoch++;
         this.#controller.abort();
         this.clearSecret(false);
@@ -147,7 +157,7 @@ export class AdminStore {
                 invites = page.items;
                 asOf = page.as_of;
                 next = page.next_cursor;
-            } else if (route.kind === 'space') {
+            } else if (route.kind === 'resources') {
                 quota = await this.api.quota({space: await this.api.publicSpace(signal), user: null}, signal);
                 storage = await this.api.storage(signal);
             } else {
@@ -193,7 +203,6 @@ export class AdminStore {
             notice = typeof success === 'string' ? success : success();
         } catch (error) {
             notice = error instanceof ApiError && error.status === 412 ? CONFLICT : describeFailure(error);
-            if (error instanceof ApiError && error.kind === 'unknown' && this.route.kind === 'invites') notice = `${RECONCILE} 请核对邀请列表；创建响应丢失时无法再次取回秘密，不要自动补建邀请。`;
             if (error instanceof ApiError && error.status === 409 && error.code === 'QUOTA_EXCEEDED') notice = '配额上限低于当前已用加预留，服务器已拒绝修改。请核对最新计量后重新决定。';
         } finally {
             if (this.#alive) {
@@ -247,7 +256,11 @@ export class AdminStore {
         const signal = this.#controller.signal;
         let report = '';
         await this.run(async () => {
-            const skipped = new Map(items.filter(i => i.revoked_at).map(i => [i.id, '跳过：已撤销。']));
+            const skipped = new Map<string, string>();
+            for (const item of items) {
+                const status = inviteStatus(item, this.asOf);
+                if (status !== '有效') skipped.set(item.id, `跳过：${status}。`);
+            }
             let snapshot: ReturnType<AdminApi['invites']> | undefined;
             report = await selectionReport(items, i => i.id, skipped,
                 eligible => this.api.revokeInvites(eligible.map(i => i.id)),
@@ -265,9 +278,92 @@ export class AdminStore {
             const epoch = this.#secretEpoch;
             const result = await this.api.createInvite(max, seconds);
             if (!this.#alive || epoch !== this.#secretEpoch) return;
-            this.#secret = result.token;
-            this.#secretId = result.invite.id;
-            this.#secretTimer = setTimeout(() => this.clearSecret(), 120_000);
-        }, '邀请已创建。请明确打开一次性秘密完成交接；离开、隐藏或刷新页面会清除它。');
+            this.#showSecret(result.token);
+        }, '邀请已创建。');
+    }
+
+    async revealInvite(inviteId: string): Promise<void> {
+        if (!this.#alive || this.loading || this.writing || this.revealing ||
+            !this.invites.some(item => item.id === inviteId)) return;
+        this.clearSecret(false);
+        const controller = new AbortController();
+        this.#reveal = controller;
+        this.notice = '';
+        this.onChange();
+        try {
+            const result = await this.api.revealInvite(inviteId, controller.signal);
+            if (controller.signal.aborted) return;
+            this.invites = this.invites.map(item => item.id === inviteId ? result.invite : item);
+            this.#showSecret(result.token);
+        } catch (error) {
+            if (controller.signal.aborted) return;
+            if (error instanceof ApiError && error.status === 404) {
+                this.notice = '邀请记录不存在，正在刷新列表。';
+                this.onChange();
+                await this.refresh();
+            } else {
+                this.notice = error instanceof ApiError && error.kind === 'unknown'
+                    ? '未能读取邀请码，请重新查看。' : describeFailure(error);
+            }
+        } finally {
+            if (this.#reveal === controller) {
+                this.#reveal = undefined;
+                this.onChange();
+            }
+        }
+    }
+
+    deleteInvite(inviteId: string) {
+        if (!this.invites.some(item => item.id === inviteId)) throw new ApiError('local');
+        return this.#deleteInvites([inviteId], false);
+    }
+
+    deleteSelected(items: Invite[]) {
+        validateSelection(items, this.invites);
+        return this.#deleteInvites(items.map(item => item.id), true);
+    }
+
+    retryDeletes(ids: string[]) {
+        if (!ids.length || ids.some(id => !this.#pendingDeletes.has(id))) throw new ApiError('local');
+        return this.#deleteInvites(ids, ids.length > 1);
+    }
+
+    async #deleteInvites(ids: string[], batch: boolean) {
+        let report = '';
+        await this.run(async () => {
+            this.cursor = undefined;
+            this.previous = [];
+            try {
+                if (!batch) {
+                    const result = await this.api.hideInvite(ids[0]!);
+                    this.#pendingDeletes.delete(result.id);
+                    report = '邀请记录已删除。';
+                    return;
+                }
+                const results = await this.api.hideInvites(ids);
+                if (!this.#alive) return;
+                const counts = {SUCCEEDED: 0, REJECTED: 0, UNKNOWN: 0, NOT_EXECUTED: 0};
+                const reasons = new Set<string>();
+                for (const result of results) {
+                    counts[result.outcome]++;
+                    if (result.outcome === 'UNKNOWN') this.#pendingDeletes.add(result.id);
+                    if (result.outcome === 'SUCCEEDED') this.#pendingDeletes.delete(result.id);
+                    if (result.outcome === 'REJECTED') {
+                        reasons.add(describeFailure(new ApiError('rejected', 0, result.code)));
+                        if (result.code === 'INVITE_STILL_VALID') this.#pendingDeletes.delete(result.id);
+                    }
+                    if (result.outcome === 'NOT_EXECUTED') reasons.add(`未执行原因：${stopReasons[result.code]}。`);
+                }
+                report = `已删除 ${counts.SUCCEEDED} 项，拒绝 ${counts.REJECTED} 项，结果未知 ${counts.UNKNOWN} 项，未执行 ${counts.NOT_EXECUTED} 项。` + [...reasons].join('');
+            } catch (error) {
+                if (this.#alive && error instanceof ApiError && error.kind === 'unknown') {
+                    for (const id of ids) this.#pendingDeletes.add(id);
+                    report = '删除结果未知，请核对邀请列表。';
+                } else {
+                    if (error instanceof ApiError && error.code === 'INVITE_STILL_VALID') this.#pendingDeletes.delete(ids[0]!);
+                    throw error;
+                }
+            }
+        }, () => report);
     }
 }

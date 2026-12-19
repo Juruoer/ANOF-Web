@@ -10,7 +10,7 @@ import type {ManagedQuota} from '../protocol.ts';
 
 const props = defineProps<{
     api: AdminApi;
-    section: 'users' | 'invites' | 'space';
+    section: 'users' | 'invites' | 'resources';
 }>();
 const operation = shallowRef<Operation | null>(null), quota = shallowRef<{
         title: string;
@@ -56,7 +56,7 @@ async function saveQuota(values: string[]) {
     <slot v-if="section==='invites'" name="invites" :context="context"/>
     <template v-else-if="!busy && !s.error">
       <slot v-if="section==='users'" name="users" :context="context"/>
-      <slot v-else-if="s.quota && s.storage" name="space" :context="context" :quota="s.quota" :storage="s.storage"/>
+      <slot v-else-if="s.quota && s.storage" name="resources" :context="context" :quota="s.quota" :storage="s.storage"/>
     </template>
     <OperationDialog v-if="operation" :operation="operation" @close="operation=null"/>
     <LimitsDialog v-if="quota" :title="quota.title" :quota="quota.value.quota"

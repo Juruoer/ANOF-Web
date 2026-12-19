@@ -33,7 +33,7 @@ export interface Invite {
     revoked_at: string | null
 }
 
-export interface CreatedInvite {
+export interface InviteWithToken {
     invite: Invite;
     token: string
 }
@@ -111,7 +111,7 @@ export function invite(value: unknown): Invite {
     };
 }
 
-export function createdInvite(value: unknown): CreatedInvite {
+function inviteWithToken(value: unknown): InviteWithToken {
     const r = object(value);
     keys(r, ['invite', 'token']);
     const info = invite(r.invite);
@@ -121,8 +121,26 @@ export function createdInvite(value: unknown): CreatedInvite {
     } catch {
         return invalid();
     }
-    if (info.used_count !== 0 || info.revoked_at !== null) invalid();
     return {invite: info, token: r.token};
+}
+
+export function createdInvite(value: unknown): InviteWithToken {
+    const result = inviteWithToken(value);
+    if (result.invite.used_count !== 0 || result.invite.revoked_at !== null) invalid();
+    return result;
+}
+
+export function revealedInvite(value: unknown, inviteId: string): InviteWithToken {
+    const result = inviteWithToken(value);
+    if (result.invite.id !== inviteId) invalid();
+    return result;
+}
+
+export function hiddenInvite(value: unknown, inviteId: string) {
+    const r = object(value);
+    keys(r, ['id', 'hidden_at']);
+    if (id(r.id) !== inviteId) invalid();
+    return {id: inviteId, hidden_at: timestamp(r.hidden_at)};
 }
 
 export function storage(value: unknown, headers: Headers, instance: string): Storage {

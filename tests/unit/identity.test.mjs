@@ -33,7 +33,7 @@ test('registration does not login or reuse the submitted secret in state', async
     calls++; assert.equal(path, '/api/v1/auth/register');
     assert.equal(JSON.parse(init.body).credential_mode, 'cookie'); return json(profile, 201);
   }));
-  await store.register('alice', 'Alice', PASSWORD, `anof_invite_${'A'.repeat(43)}`);
+  assert.equal(await store.register('alice', 'Alice', PASSWORD, `anof_invite_${'A'.repeat(43)}`), true);
   assert.equal(calls, 1); assert.equal(store.state.phase, 'anonymous'); assert.equal(store.state.user, null);
   assert.match(store.state.notice, /注册成功/u);
 });
@@ -231,7 +231,42 @@ test('persisted restoration coalesces a replacement for a suspended identity che
   assert.equal(reads, 3); assert.equal(store.state.verification, 'verified'); assert.equal(store.state.epoch, epoch);
 });
 
-test('login rejection has one credential error message without disclosing account existence',async()=>{
- const store=new IdentityStore(new ApiClient('https://localhost',async()=>fault(401,'UNAUTHENTICATED')));
- await store.login('alice',PASSWORD);assert.equal(store.state.notice,'用户名或密码错误。');assert.equal(store.state.phase,'anonymous');
+test('login distinguishes only the documented status and error code pairs', async () => {
+  for (const [status, code, message] of [
+    [401, 'INVALID_CREDENTIALS', /^账户或密码错误。$/u],
+    [403, 'ACCOUNT_DISABLED', /^账户已禁用，请联系管理员。$/u],
+    [401, 'UNAUTHENTICATED', /会话已失效/u],
+    [403, 'REQUEST_ORIGIN_REJECTED', /请求来源被拒绝/u],
+    [403, 'INVALID_CREDENTIALS', /服务器拒绝/u],
+    [401, 'ACCOUNT_DISABLED', /服务器拒绝/u],
+    [429, 'RATE_LIMITED', /请求过于频繁/u],
+    [409, 'SESSION_LIMIT_REACHED', /活动会话已达上限/u],
+  ]) {
+    const client = new ApiClient('https://localhost', async () => fault(status, code));
+    const store = new IdentityStore(client);
+    let invalidations = 0;
+    client.onUnauthenticated = () => { invalidations++; };
+    await store.login('alice', PASSWORD);
+    assert.match(store.state.notice, message);
+    assert.equal(store.state.phase, 'anonymous');
+    assert.equal(invalidations, 0);
+  }
+});
+
+test('unknown logout recovery remains available after a failed login replaces the notification', async () => {
+  const store = new IdentityStore(new ApiClient('https://localhost', async (path, init) => {
+    if (init.method === 'DELETE') throw Error('controlled loss');
+    if (path.endsWith('/sessions')) return fault(401, 'INVALID_CREDENTIALS');
+    return me();
+  }));
+  await store.refresh();
+  await store.logout();
+  await store.login('alice', PASSWORD);
+  assert.equal(store.state.notice, '账户或密码错误。');
+  assert.equal(store.state.logoutUnconfirmed, true);
+  await store.refreshAutomatically();
+  assert.equal(store.state.phase, 'anonymous');
+  await store.refresh();
+  assert.equal(store.state.phase, 'authenticated');
+  assert.equal(store.state.logoutUnconfirmed, false);
 });

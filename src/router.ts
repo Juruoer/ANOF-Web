@@ -1,7 +1,7 @@
 const routes = [
     'login', 'register', 'account', 'password', 'capacity', 'transfers', 'upload',
     'private/files', 'private/trash', 'public/files', 'public/trash',
-    'admin/users', 'admin/invites', 'admin/space',
+    'admin/users', 'admin/invites', 'admin/resources',
 ] as const;
 
 export type Route = typeof routes[number];
@@ -36,8 +36,8 @@ export function adminSection(route: string | null) {
             return 'users';
         case 'admin/invites':
             return 'invites';
-        case 'admin/space':
-            return 'space';
+        case 'admin/resources':
+            return 'resources';
         default:
             return null;
     }

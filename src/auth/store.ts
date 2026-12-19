@@ -5,6 +5,17 @@ import {ApiError, CONFLICT, describeFailure, RECONCILE} from '../api/errors.ts';
 import {validateDisplayName, validateInvite, validateLogin, validatePassword} from './protocol.ts';
 import type {CurrentUser} from './protocol.ts';
 
+export const INVALID_CREDENTIALS = '账户或密码错误。';
+export const ACCOUNT_DISABLED = '账户已禁用，请联系管理员。';
+
+function loginFailure(error: unknown): string {
+    if (error instanceof ApiError && error.kind === 'rejected') {
+        if (error.status === 401 && error.code === 'INVALID_CREDENTIALS') return INVALID_CREDENTIALS;
+        if (error.status === 403 && error.code === 'ACCOUNT_DISABLED') return ACCOUNT_DISABLED;
+    }
+    return describeFailure(error);
+}
+
 export interface IdentityState {
     phase: 'checking' | 'anonymous' | 'authenticated' | 'error';
     user: CurrentUser | null;
@@ -13,6 +24,7 @@ export interface IdentityState {
     verification: 'pending' | 'verified' | 'failed';
     epoch: number;
     notice: string;
+    logoutUnconfirmed: boolean;
 }
 
 export class IdentityStore {
@@ -24,6 +36,7 @@ export class IdentityStore {
         binding: null,
         busy: false,
         notice: '',
+        logoutUnconfirmed: false,
         verification: 'pending',
         epoch: 0
     };
@@ -151,7 +164,8 @@ export class IdentityStore {
                 user: result,
                 binding,
                 verification: 'verified',
-                notice: this.#state.notice.includes('未确认服务端撤销') ? this.#state.notice : '',
+                notice: this.#state.logoutUnconfirmed && !expectedId ? '此前登出未确认服务端撤销，当前身份已重新核对。' : '',
+                logoutUnconfirmed: false,
                 epoch: this.#state.epoch + (changed ? 1 : 0)
             });
         } catch (error) {
@@ -199,23 +213,25 @@ export class IdentityStore {
                 await this.#readIdentity(result.id);
             } catch (error) {
                 if (generation !== this.#generation) return;
-                const notice = (error instanceof ApiError && error.status === 401 ? '用户名或密码错误。' : describeFailure(error)) + (error instanceof ApiError && error.kind === 'unknown' ? ` ${await this.#reconcileAnonymous()}` : '');
+                const notice = loginFailure(error) + (error instanceof ApiError && error.kind === 'unknown' ? ` ${await this.#reconcileAnonymous()}` : '');
                 if (generation === this.#generation) this.#publish({notice});
             }
         });
     }
 
-    async register(login: string, displayName: string, password: string, invite: string): Promise<void> {
+    async register(login: string, displayName: string, password: string, invite: string): Promise<boolean> {
         validateLogin(login);
         validateDisplayName(displayName);
         validatePassword(password);
         validateInvite(invite);
+        let confirmed = false;
         await this.#mutation(async () => {
             this.invalidate();
             const generation = this.#generation;
             try {
                 await this.#auth.register(login, displayName, password, invite);
                 if (generation !== this.#generation) return;
+                confirmed = true;
                 this.#publish({notice: '注册成功！'});
             } catch (error) {
                 if (generation !== this.#generation) return;
@@ -223,6 +239,7 @@ export class IdentityStore {
                 if (error instanceof ApiError && error.kind === 'unknown') await this.#reconcileAnonymous();
             }
         });
+        return confirmed;
     }
 
     async logout(): Promise<void> {
@@ -233,11 +250,11 @@ export class IdentityStore {
             try {
                 await this.api.waitForMutation();
                 await this.#auth.logout();
-                if (generation === this.#generation) this.#publish({notice: '已确认登出。'});
+                if (generation === this.#generation) this.#publish({notice: '已确认登出。', logoutUnconfirmed: false});
             } catch (error) {
                 if (generation !== this.#generation) return;
                 const notice = `${describeFailure(error)} 未确认服务端撤销；本地身份已清除。 ${await this.#reconcileAnonymous()}`;
-                if (generation === this.#generation) this.#publish({notice});
+                if (generation === this.#generation) this.#publish({notice, logoutUnconfirmed: true});
             }
         });
     }

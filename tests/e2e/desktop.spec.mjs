@@ -1,4 +1,4 @@
-import {rowAction,closeDialogs} from './actions.mjs';
+import {countFileDigests,rowAction,closeDialogs} from './actions.mjs';
 import {test,expect,login, notice } from './fixture.mjs';
 
 async function request(page,path,method='GET',body){
@@ -102,12 +102,13 @@ test('desktop long filenames support keyboard selection, explicit batch move and
 });
 
 test('same-page retained file resumes after unknown PATCH and terminal history hides without deleting content',async({page,site})=>{
- await page.addInitScript(()=>{const original=fetch;let lost=false;window.hashRuns=0;const NativeWorker=Worker;window.Worker=class extends NativeWorker{constructor(...args){super(...args);window.hashRuns++;}};window.fetch=async(...args)=>{const response=await original(...args);if(!lost&&args[1]?.method==='PATCH'){lost=true;await response.arrayBuffer();throw new TypeError('Controlled committed response loss');}return response;};});
+ await countFileDigests(page);
+ await page.addInitScript(()=>{const original=fetch;let lost=false;window.fetch=async(...args)=>{const response=await original(...args);if(!lost&&args[1]?.method==='PATCH'){lost=true;await response.arrayBuffer();throw new TypeError('Controlled committed response loss');}return response;};});
  await login(page,site.origin);await page.getByRole('menuitem',{name:'文件管理',exact:true}).click();
  await page.getByRole('button',{name:'上传到当前目录'}).click();await page.getByLabel('选择上传文件').setInputFiles({name:'retained.txt',mimeType:'text/plain',buffer:Buffer.from('retained-data')});await page.getByRole('dialog',{name:'上传文件'}).getByRole('button',{name:'确认',exact:true}).click();
  await expect(page.locator('.upload-panel').getByRole('button',{name:'继续：retained.txt'})).toBeVisible();await page.getByRole('menuitem',{name:'上传管理',exact:true}).click();
  await rowAction(page,page.locator('.transfers .el-table__body-wrapper tr').filter({hasText:'retained.txt'}),'继续上传');
- await expect(page.locator('.transfers .el-table__body-wrapper tr').filter({hasText:'retained.txt'})).toContainText('上传完成');await closeDialogs(page);expect(await page.evaluate(()=>window.hashRuns)).toBe(2);
+ await expect(page.locator('.transfers .el-table__body-wrapper tr').filter({hasText:'retained.txt'})).toContainText('上传完成');await closeDialogs(page);expect(await page.evaluate(()=>window.hashRuns)).toBe(1);
  const history=await request(page,'/api/v1/uploads?limit=100');const upload=history.items[0];expect(upload.state).toBe('COMPLETED');
  await page.getByRole('menuitem',{name:'刷新页面'}).click();const row=page.locator('.transfers .el-table__body-wrapper tr').filter({hasText:'retained.txt'});
  await rowAction(page,row,'删除记录');await page.getByRole('button',{name:'确认删除记录'}).click();await expect(row).toHaveCount(0);
