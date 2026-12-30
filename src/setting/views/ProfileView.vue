@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import Placeholder from '../../components/skeleton/Placeholder.vue';
 import {ElButton, ElTooltip} from 'element-plus';
 import DeletionDialog from '../components/DeletionDialog.vue';
 import {profilePolicies, rateText} from '../policies.ts';
@@ -76,14 +77,19 @@ function save() {
 </script>
 
 <template>
-  <dl v-if="state.user" class="account-facts">
+  <dl :aria-busy="loading" v-if="state.user" class="account-facts">
     <dt>登录名</dt>
     <dd>{{ state.user.login }}</dd>
     <dt>显示名称</dt>
     <dd>{{ state.user.display_name }}</dd>
     <dt>角色</dt>
     <dd>{{ state.user.role === 'administrator' ? '管理员' : '成员' }}</dd>
-    <template v-if="policy">
+    <template v-if="!policy && loading">
+      <template v-for="label in ['上传并发上限','下载并发上限','账户上传速率','账户下载速率','上传登记容量']" :key="label">
+        <dt>{{ label }}</dt><dd><Placeholder/></dd>
+      </template>
+    </template>
+    <template v-else-if="policy">
       <dt>上传并发上限</dt><dd>{{ policy.upload.effective }} 个文件</dd>
       <dt>下载并发上限</dt><dd>{{ policy.download.effective }} 个文件</dd>
       <dt>账户上传速率</dt><dd>{{ rateText(policy.speed.effective.upload_kib_s) }}</dd>
@@ -101,6 +107,7 @@ function save() {
       <dd>{{ policy.capacity.active }} / {{ policy.capacity.activeLimit }}<span v-if="policy.capacity.instanceActiveLimit">（实例上限 {{ policy.capacity.instanceActiveLimit }}）</span></dd>
     </template>
   </dl>
+  <ElButton v-if="!policy && !loading && state.verification==='verified'" @click="readPolicies">重新读取传输配置</ElButton>
   <ElButton :disabled="busy || state.busy || state.verification !== 'verified'" @click="editName">修改显示名称</ElButton>
   <ElButton v-if="state.user?.role === 'member'" type="danger" plain
             :disabled="busy || state.busy || state.verification !== 'verified'" @click="deleting=true">永久注销账户</ElButton>
@@ -111,7 +118,7 @@ function save() {
     <ElButton v-if="state.verification==='failed'" :disabled="state.busy" @click="store.refresh()">重新核对身份</ElButton>
   </Dialog>
   <DeletionDialog v-if="deleting" title="永久注销账户" password-label="当前密码"
-                  @close="deleting=false" @submit="password => store.deleteAccount(password)"/>
+                  @close="deleting=false" :submit="password => store.deleteAccount(password)"/>
 </template>
 
 <style scoped>

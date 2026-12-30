@@ -5,6 +5,7 @@ import type {useAppSession} from '../composables/useAppSession.ts';
 import type {Route} from '../router.ts';
 import LoginView from '../auth/views/LoginView.vue';
 import RegisterView from '../auth/views/RegisterView.vue';
+import SharesView from '../share/views/SharesView.vue';
 import FilesView from '../drive/views/FilesView.vue';
 import TrashView from '../drive/views/TrashView.vue';
 import ProfileView from '../setting/views/ProfileView.vue';
@@ -32,6 +33,7 @@ const pageTitles = {
     'public/files': '公共空间',
     'private/trash': '个人回收站',
     'public/trash': '公共回收站',
+    shares: '我的分享',
     transfers: '上传历史',
     upload: '上传文件',
     account: '账户资料',
@@ -105,6 +107,8 @@ function guard(event: Event) {
         <FilesView v-else-if="(route==='private/files' || route==='public/files') && files && app.upload"
                    :context="files" :transfers="app.upload" :blocked="app.blocked"/>
         <TrashView v-else-if="(route==='private/trash' || route==='public/trash') && files" :context="files"/>
+        <SharesView v-else-if="route==='shares' && app.drive" ref="currentView"
+                    :client="app.drive.client" :blocked="app.blocked"/>
         <UploadHistoryView v-else-if="route==='transfers' && app.drive && app.upload" ref="currentView"
                            :drive="app.drive" :store="app.upload"/>
         <UploadView v-else-if="route==='upload' && app.drive && app.upload" ref="currentView"
@@ -121,7 +125,7 @@ function guard(event: Event) {
             <InvitesView v-bind="bindings"/>
           </template>
           <template #resources="bindings">
-            <ResourcesView v-bind="bindings"/>
+            <ResourcesView v-bind="bindings" :blocked="app.blocked"/>
           </template>
         </AdminView>
       </section>

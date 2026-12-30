@@ -1,7 +1,7 @@
 import {ApiError} from '../api/errors.ts';
 import {myCapacity, myConcurrency, rates} from '../setting/policies.ts';
 import type {ApiClient, RequestOptions} from '../api/client.ts';
-import {id, invalid, keys, object, timestamp} from '../api/decode.ts';
+import {id, invalid} from '../api/decode.ts';
 import {boundedPage} from '../drive/protocol.ts';
 import {DEFAULT_PAGE_SIZE, pageQuery, sortQuery, type Sort} from '../api/pagination.ts';
 import {empty} from '../auth/protocol.ts';
@@ -80,7 +80,8 @@ export class TransferApi {
 
     list(cursor?: string, signal?: AbortSignal, clientId?: string, sort?: Sort) {
         if (clientId && (cursor || sort)) invalid();
-        return this.client.request(`/api/v1/uploads?${pageQuery(DEFAULT_PAGE_SIZE, cursor)}${clientId ? `&client_upload_id=${id(clientId)}` : sortQuery('uploads', sort)}`, {
+        const query = clientId ? `client_upload_id=${id(clientId)}` : pageQuery(DEFAULT_PAGE_SIZE, cursor) + sortQuery('uploads', sort);
+        return this.client.request(`/api/v1/uploads?${query}`, {
             status: 200, ...(signal ? {signal} : {}), decode: v => {
                 const p = boundedPage(v, x => this.#decode(x));
                 if (clientId && (p.items.length > 1 || p.next_cursor || p.items.some(u => u.client_upload_id !== clientId))) invalid();
@@ -161,14 +162,9 @@ export class TransferApi {
         });
     }
 
-    hide(uploadId: string, signal: AbortSignal) {
+    deleteHistory(uploadId: string, signal: AbortSignal) {
         return this.#write(`/api/v1/uploads/${id(uploadId)}/history`, {
-            method: 'PUT', status: 200, signal, body: {hidden: true}, decode: v => {
-                const r = object(v);
-                keys(r, ['id', 'hidden_at']);
-                if (id(r.id) !== uploadId) invalid();
-                return {id: uploadId, hidden_at: timestamp(r.hidden_at)};
-            }
+            method: 'DELETE', status: 204, signal, decode: empty
         });
     }
 

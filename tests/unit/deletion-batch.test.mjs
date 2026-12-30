@@ -139,14 +139,14 @@ test('delegated deletion reconciles only uncertain and conflicting users without
     const report = await submitUserDeletions(api, [before, {user: {...profile, login: 'bob', id: INSTANCE}}], true, 'pass1234', new AbortController().signal);
     assert.deepEqual(calls, ['POST', ID]);
     assert.match(report, /alice：资料版本已变化，任务正在清理/);
-    assert.match(report, /bob：注销申请已受理/);
+    assert.match(report, /注销用户：已受理 1 项，拒绝 1 项/);
 });
 
 test('mixed batch results preserve selected order, skips and observations after uncertainty', async () => {
     const {selectionReport} = await import('../../src/api/batch.ts');
     const rows = ['skip', 'ok', 'reject', 'unknown', 'stop'].map(id => ({id}));
     const checked = [], sent = [];
-    const report = await selectionReport(rows, r => r.id, new Map([['skip', '跳过']]), async eligible => {
+    const report = await selectionReport('移动', rows, r => r.id, new Map([['skip', '跳过']]), async eligible => {
         sent.push(eligible.map(r => r.id));
         return [{id:'ok',outcome:'SUCCEEDED'},{id:'reject',outcome:'REJECTED',code:'QUOTA_EXCEEDED'},
             {id:'unknown',outcome:'UNKNOWN',code:'COMMIT_OUTCOME_UNKNOWN'},
@@ -154,7 +154,10 @@ test('mixed batch results preserve selected order, skips and observations after 
     }, async row => {checked.push(row.id);return '当前条目不可见。';}, new AbortController().signal);
     assert.deepEqual(sent,[['ok','reject','unknown','stop']]);
     assert.deepEqual(checked,['unknown']);
-    assert.match(report,/skip：跳过\nok：操作已确认。\nreject：已拒绝（QUOTA_EXCEEDED）.*\nunknown：操作结果未知。当前条目不可见。\nstop：未执行/);
+    assert.match(report,/移动：成功 1 项，拒绝 1 项，结果未知 1 项，未执行 1 项，跳过 1 项。/);
+    assert.match(report,/unknown：操作结果未知。当前条目不可见。/);
+    assert.match(report,/reject：.*配额不足/);
+    assert.equal(report.split('\n').length,3);
 });
 
 test('a late deletion receipt cannot override identity invalidation or replay after account change', async () => {

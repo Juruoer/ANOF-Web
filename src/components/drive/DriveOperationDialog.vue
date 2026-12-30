@@ -2,6 +2,7 @@
 import {ref} from 'vue';
 import {ElInput} from 'element-plus';
 import OperationDialog, {type Operation} from '../OperationDialog.vue';
+import Placeholder from '../skeleton/Placeholder.vue';
 import DestinationPicker from './DestinationPicker.vue';
 import type {DriveApi} from '../../drive/api.ts';
 import {validateName, type Node, type Space} from '../../drive/protocol.ts';
@@ -9,6 +10,8 @@ import {validateName, type Node, type Space} from '../../drive/protocol.ts';
 export interface DriveOperation extends Omit<Operation, 'action'> {
     name?: string;
     spaces?: Space[];
+    reading?: boolean;
+    initial?: string;
     action: (name: string, target: Node | null) => Promise<unknown>;
 }
 
@@ -25,12 +28,16 @@ function submit() {
 </script>
 
 <template>
-  <OperationDialog :operation="{ ...operation, action: submit }" :confirm-disabled="!!operation.spaces && !target"
+  <OperationDialog :operation="{ ...operation, action: submit }" :confirm-disabled="!!operation.reading || !!operation.spaces && !target"
                    @close="emit('close')">
     <label v-if="operation.name !== undefined">
       名称
       <ElInput v-model="name" aria-label="名称" :maxlength="255"/>
     </label>
-    <DestinationPicker v-if="operation.spaces" :api="drive" :spaces="operation.spaces" @select="target=$event"/>
+    <fieldset v-if="operation.reading" aria-busy="true">
+      <legend>选择目标目录</legend>
+      <Placeholder :lines="2"/>
+    </fieldset>
+    <DestinationPicker v-else-if="operation.spaces" :api="drive" :spaces="operation.spaces" :initial="operation.initial" @select="target=$event"/>
   </OperationDialog>
 </template>

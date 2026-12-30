@@ -1,9 +1,12 @@
+import {batchNotice} from '../api/batchNotice.ts';
 import {selectionReport, stopReasons, validateSelection} from '../api/batch.ts';
 import type {Sort} from '../api/pagination.ts';
 import {ApiError, CONFLICT, describeFailure} from '../api/errors.ts';
 import type {User} from '../auth/protocol.ts';
 import type {AdminApi} from './api.ts';
-import {inviteStatus, type AdminUser, type Invite, type ManagedQuota, type Storage} from './protocol.ts';
+import {inviteStatus, type AdminUser, type Invite, type ManagedQuota} from './protocol.ts';
+
+import type {Overview} from './overview.ts';
 
 export type AdminRoute =
     { kind: 'users' }
@@ -21,18 +24,19 @@ export class AdminStore {
 
     async setSort(sort: Sort): Promise<void> {
         this.sort = sort;
-        await this.refresh();
+        await this.refresh(false);
     }
 
     users: User[] = [];
     invites: Invite[] = [];
     detail: AdminUser | null = null;
     quota: ManagedQuota | null = null;
-    storage: Storage | null = null;
+    overview: Overview | null = null;
     next: string | null = null;
     cursor: string | undefined;
     previous: (string | undefined)[] = [];
     loading = false;
+    refreshing = false;
     writing = false;
     error = false;
     notice = '';
@@ -88,7 +92,7 @@ export class AdminStore {
         this.invites = [];
         this.detail = null;
         this.quota = null;
-        this.storage = null;
+        this.overview = null;
         this.next = null;
     }
 
@@ -112,11 +116,11 @@ export class AdminStore {
         await this.#read(route);
     }
 
-    async refresh(): Promise<void> {
+    async refresh(retain = true): Promise<void> {
         if (!this.writing && this.#alive) {
             this.previous = [];
             this.notice = '';
-            await this.#read(this.route);
+            await this.#read(this.route, undefined, false, retain);
         }
     }
 
@@ -131,7 +135,7 @@ export class AdminStore {
         await this.#read(this.route, this.previous.pop());
     }
 
-    async #read(route: AdminRoute, cursor?: string, preserveSecret = false): Promise<void> {
+    async #read(route: AdminRoute, cursor?: string, preserveSecret = false, retain = false): Promise<void> {
         if (!this.#alive) return;
         if (!preserveSecret) this.clearSecret(false);
         const epoch = ++this.#epoch;
@@ -140,14 +144,15 @@ export class AdminStore {
         const signal = this.#controller.signal;
         this.route = route;
         this.cursor = cursor;
+        this.refreshing = retain && !this.error && !this.loading;
         this.loading = true;
         this.error = false;
-        this.#clearData();
+        if (!this.refreshing) this.#clearData();
         this.onChange();
         try {
             let asOf = '';
             let users: User[] = [], invites: Invite[] = [], detail: AdminUser | null = null,
-                quota: ManagedQuota | null = null, storage: Storage | null = null, next: string | null = null;
+                quota: ManagedQuota | null = null, overview: Overview | null = null, next: string | null = null;
             if (route.kind === 'users') {
                 const page = await this.api.users(cursor, signal, this.sort);
                 users = page.items;
@@ -158,8 +163,10 @@ export class AdminStore {
                 asOf = page.as_of;
                 next = page.next_cursor;
             } else if (route.kind === 'resources') {
-                quota = await this.api.quota({space: await this.api.publicSpace(signal), user: null}, signal);
-                storage = await this.api.storage(signal);
+                [overview, quota] = await Promise.all([
+                    this.api.overview(signal),
+                    this.api.publicSpace(signal).then(space => this.api.quota({space, user: null}, signal))
+                ]);
             } else {
                 detail = await this.api.user(route.user, signal);
                 if (route.kind === 'privateQuota') quota = await this.api.quota({
@@ -177,15 +184,17 @@ export class AdminStore {
             this.invites = invites;
             this.detail = detail;
             this.quota = quota;
-            this.storage = storage;
+            this.overview = overview;
             this.next = next;
         } catch (error) {
             if (!this.#alive || epoch !== this.#epoch) return;
+            this.#clearData();
             this.error = true;
             this.notice = describeFailure(error);
         } finally {
             if (this.#alive && epoch === this.#epoch) {
                 this.loading = false;
+                this.refreshing = false;
                 this.onChange();
             }
         }
@@ -207,7 +216,7 @@ export class AdminStore {
         } finally {
             if (this.#alive) {
                 // 对当前资源重新读取只是核对，不将未知写入改判为成功，也不重新发送写请求。
-                await this.#read(this.route, this.cursor, true);
+                await this.#read(this.route, this.cursor, true, this.route.kind === 'resources');
                 if (this.#alive) {
                     this.writing = false;
                     this.notice = notice + (this.error ? ' 当前资源也未能重新读取。' : '');
@@ -244,7 +253,7 @@ export class AdminStore {
                     }
                 }
             }
-            report = await selectionReport(users, u => u.login, skipped,
+            report = await selectionReport('禁用用户', users, u => u.login, skipped,
                 eligible => this.api.disableUsers(eligible.map(u => profiles.get(u.id)!)),
                 async user => (await this.api.user(user.id, signal)).user.enabled ? '账户当前已启用。' : '账户当前已禁用。',
                 signal);
@@ -262,7 +271,7 @@ export class AdminStore {
                 if (status !== '有效') skipped.set(item.id, `跳过：${status}。`);
             }
             let snapshot: ReturnType<AdminApi['invites']> | undefined;
-            report = await selectionReport(items, i => i.id, skipped,
+            report = await selectionReport('撤销邀请', items, () => '', skipped,
                 eligible => this.api.revokeInvites(eligible.map(i => i.id)),
                 async invite => {
                     snapshot ??= this.api.invites(this.cursor, signal, this.sort);
@@ -335,34 +344,31 @@ export class AdminStore {
             this.previous = [];
             try {
                 if (!batch) {
-                    const result = await this.api.hideInvite(ids[0]!);
-                    this.#pendingDeletes.delete(result.id);
+                    await this.api.deleteInvite(ids[0]!);
+                    this.#pendingDeletes.delete(ids[0]!);
                     report = '邀请记录已删除。';
                     return;
                 }
-                const results = await this.api.hideInvites(ids);
+                const results = await this.api.deleteInvites(ids);
                 if (!this.#alive) return;
-                const counts = {SUCCEEDED: 0, REJECTED: 0, UNKNOWN: 0, NOT_EXECUTED: 0};
-                const reasons = new Set<string>();
-                for (const result of results) {
-                    counts[result.outcome]++;
+                report = batchNotice('删除邀请记录', results.map(result => {
                     if (result.outcome === 'UNKNOWN') this.#pendingDeletes.add(result.id);
                     if (result.outcome === 'SUCCEEDED') this.#pendingDeletes.delete(result.id);
                     if (result.outcome === 'REJECTED') {
-                        reasons.add(describeFailure(new ApiError('rejected', 0, result.code)));
-                        if (result.code === 'INVITE_STILL_VALID') this.#pendingDeletes.delete(result.id);
+                        if (result.code === 'NOT_FOUND') this.#pendingDeletes.delete(result.id);
+                        return {...result, reason: describeFailure(new ApiError('rejected', 0, result.code))};
                     }
-                    if (result.outcome === 'NOT_EXECUTED') reasons.add(`未执行原因：${stopReasons[result.code]}。`);
-                }
-                report = `已删除 ${counts.SUCCEEDED} 项，拒绝 ${counts.REJECTED} 项，结果未知 ${counts.UNKNOWN} 项，未执行 ${counts.NOT_EXECUTED} 项。` + [...reasons].join('');
+                    if (result.outcome === 'NOT_EXECUTED') return {...result, reason: stopReasons[result.code] ?? '未执行'};
+                    return result;
+                }), '已删除');
             } catch (error) {
                 if (this.#alive && error instanceof ApiError && error.kind === 'unknown') {
                     for (const id of ids) this.#pendingDeletes.add(id);
                     report = '删除结果未知，请核对邀请列表。';
-                } else {
-                    if (error instanceof ApiError && error.code === 'INVITE_STILL_VALID') this.#pendingDeletes.delete(ids[0]!);
-                    throw error;
-                }
+                } else if (!batch && error instanceof ApiError && error.status === 404 && error.code === 'NOT_FOUND') {
+                    this.#pendingDeletes.delete(ids[0]!);
+                    report = '邀请记录不存在，无法确认此前的删除结果。';
+                } else throw error;
             }
         }, () => report);
     }

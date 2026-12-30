@@ -2,9 +2,9 @@
 // 在其内置报告收尾之前移除原始错误文本，保留失败数量和安全位置；不更改测试状态或重试策略。
 export function sanitizeErrors(info) {
   for (const error of info.errors) {
-    // Retain only known shutdown categories. Never include raw child process output.
-    const shutdown = /^Error: Fixture shutdown failed: Browser fixture failed: (child shutdown deadline|child log limit or drain failure|proxy log limit|secret found in fixture logs|process exit failure|fixture command failed: anof|fixture interrupted)\s*$/u.exec(error.message ?? '');
-    if (shutdown) info.annotations.push({ type: 'safe-failure', description: 'Fixture shutdown: ' + shutdown[1] });
+    // Only fixed labels may survive sanitization, never the raw process output.
+    const fixture = /^(?:Error: )?Fixture (startup|shutdown failed): Browser fixture failed: (initialization deadline|initialization failure|initialization output limit|backend readiness deadline|proxy startup failure|proxy readiness deadline|child shutdown deadline|child log limit or drain failure|proxy log limit|secret found in fixture logs|process exit failure|fixture command failed: (?:anof|openssl|nginx)|fixture interrupted|TimeoutExpired|OSError|FileNotFoundError)\s*$/u.exec(error.message ?? '');
+    if (fixture) info.annotations.push({ type: 'safe-failure', description: 'Fixture ' + fixture[1] + ': ' + fixture[2] });
     const location = error.stack?.split('\n').find(line => /^\s*at .*tests\/e2e\/[^\n]+:\d+:\d+\)?$/u.test(line));
     const category = /timeout/iu.test(error.message ?? '') ? 'timeout' : /Fixture/iu.test(error.message ?? '') ? 'fixture failure' : 'assertion or operation failure';
     info.annotations.push({ type: 'safe-failure', description: category + (location ? `; ${location.trim()}` : '') });

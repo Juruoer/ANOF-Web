@@ -24,21 +24,29 @@ function createDrivePage(api: DriveApi, section: () => Section | null) {
         store.destroy();
     });
 
+    const opening = shallowRef(false), failed = shallowRef(false);
     let selection = 0;
     let openedByCopy: string | undefined;
 
     async function openSpace(kind: 'private' | 'public', trash: boolean, query?: string) {
         const token = ++selection;
+        opening.value = true;
+        failed.value = false;
         try {
             const spaces = store.spaces.length ? store.spaces : await store.api.spaces(navigation.signal);
             if (token !== selection || navigation.signal.aborted) return;
             const space = spaces.find(item => item.kind === kind);
-            if (!space) return;
+            if (!space) throw Error('空间不可用。');
             if (query !== undefined) await store.go({kind: 'search', space: space.id, query});
             else if (trash) await store.go({kind: 'trash', space: space.id});
             else await store.go({kind: 'directory', space: space.id, node: space.root_node_id});
         } catch (error) {
-            if (token === selection && !navigation.signal.aborted) notify(describeFailure(error), 'error');
+            if (token === selection && !navigation.signal.aborted) {
+                failed.value = true;
+                notify(describeFailure(error), 'error');
+            }
+        } finally {
+            if (token === selection) opening.value = false;
         }
     }
 
@@ -59,11 +67,13 @@ function createDrivePage(api: DriveApi, section: () => Section | null) {
     }, {immediate: true});
 
     const space = computed(() => s.value.spaces.find(space => 'space' in s.value.route && space.id === s.value.route.space));
-    const busy = computed(() => s.value.loading || s.value.writing);
+    const loading = computed(() => opening.value || s.value.loading && !s.value.refreshing);
+    const busy = computed(() => opening.value || s.value.loading || s.value.writing);
+    const error = computed(() => !opening.value && (failed.value || s.value.error));
 
     function refresh() {
         const current = section();
-        if (current) return store.route.kind === 'spaces' ? openSpace(current.kind, current.trash) : store.refresh();
+        if (current) return failed.value || store.route.kind === 'spaces' ? openSpace(current.kind, current.trash) : store.refresh();
     }
 
     function confirm(title: string, message: string, label: string, action: () => Promise<unknown>) {
@@ -92,6 +102,8 @@ function createDrivePage(api: DriveApi, section: () => Section | null) {
         s,
         space,
         busy,
+        loading,
+        error,
         refresh,
         openSpace,
         confirm,

@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import {triggerRef, computed, ref, shallowRef, watch, onBeforeUnmount} from 'vue';
 import {ElButton, ElProgress, ElTooltip} from 'element-plus';
-import {ArrowDown, ArrowUp, Close, VideoPause, VideoPlay, Top, Upload} from '@element-plus/icons-vue';
+import {Edit, ArrowDown, ArrowUp, Close, VideoPause, VideoPlay, Top, Upload} from '@element-plus/icons-vue';
+import DriveOperationDialog, {type DriveOperation} from '../../components/drive/DriveOperationDialog.vue';
+import type {DriveApi} from '../../drive/api.ts';
 import OperationDialog from '../../components/OperationDialog.vue';
 import type {Operation} from '../../components/OperationDialog.vue';
 import {createUploadNotices} from '../upload-notices.ts';
@@ -13,6 +15,7 @@ import type {TransferStore, Progress} from '../store.ts';
 const props = defineProps<{
     store: TransferStore | null;
     gated: boolean;
+    drive: DriveApi | null;
 }>();
 // A row moving under the pointer must not leave a tooltip blocking the next row.
 const actionTip = {enterable: false, popperStyle: {pointerEvents: 'none'}} as const;
@@ -81,6 +84,34 @@ async function perform(action: () => Promise<unknown> | void) {
     }
 }
 
+const target = shallowRef<DriveOperation>();
+let picker: AbortController | undefined;
+function closePicker() {
+    picker?.abort();
+    target.value = undefined;
+}
+onBeforeUnmount(closePicker);
+async function editTarget(item: Progress) {
+    const owner = current.value, selected = job(item);
+    if (!owner || !selected || !props.drive || disabled.value) return;
+    closePicker();
+    picker = new AbortController();
+    const {signal} = picker;
+    const draft: DriveOperation = {
+        title: '修改目标', name: selected.name, initial: selected.parent_id, label: '确认',
+        action: (name, node) => perform(() => owner.changeTarget(selected, node!, name))
+    };
+    target.value = {...draft, reading: true};
+    try {
+        const spaces = await props.drive.spaces(signal);
+        if (!signal.aborted) target.value = {...draft, spaces: selected.record ? spaces.filter(s => s.id === selected.space_id) : spaces};
+    } catch (error) {
+        if (signal.aborted) return;
+        closePicker();
+        notify(describeFailure(error), 'error');
+    }
+}
+
 function remove(item: Progress) {
     if (disabled.value) {
         notify('当前身份或浏览器状态不允许操作。', 'warning');
@@ -99,7 +130,6 @@ function remove(item: Progress) {
         message: `是否取消上传 ${item.name}？`,
         label: '确认',
         action: async () => {
-            operation.value = null;
             await perform(() => current.value!.cancelItem(item));
         }
     };
@@ -125,7 +155,7 @@ function remove(item: Progress) {
       <div v-if="!collapsed" id="upload-panel-details" class="upload-panel-details">
         <ul>
           <li v-for="(item,index) in panelItems" :key="item.client_upload_id??index">
-            <strong :title="`${item.name} · ${item.state}`">{{ item.upload_id ? item.name : '待登记 · ' + item.name }}</strong>
+            <strong :title="`${item.name} · ${item.state}`">{{ item.state === '名称冲突' ? '名称冲突 · ' + item.name : item.upload_id ? item.name : '待登记 · ' + item.name }}</strong>
             <ElProgress :percentage="quotaPercent(item.confirmed,item.size)" :show-text="false"
                         :aria-label="`${item.name} 确认字节进度`"/>
             <span class="upload-bytes"
@@ -133,7 +163,10 @@ function remove(item: Progress) {
                 formatBytes(item.size)
               }}</span>
             <div class="upload-item-actions">
-              <ElTooltip v-bind="actionTip" v-if="!item.upload_id&&current.registrationPaused&&job(item)" content="继续登记">
+              <ElTooltip v-bind="actionTip" v-if="item.state==='名称冲突'" content="修改目标">
+                <ElButton text :icon="Edit" :disabled="disabled" :aria-label="`修改目标：${item.name}`" @click="editTarget(item)"/>
+              </ElTooltip>
+              <ElTooltip v-bind="actionTip" v-else-if="!item.upload_id&&current.registrationPaused&&job(item)" content="继续登记">
                 <ElButton text :icon="VideoPlay" :disabled="disabled" :aria-label="`继续登记：${item.name}`"
                           @click="perform(()=>current!.continueJob(job(item)!))"/>
               </ElTooltip>
@@ -150,9 +183,9 @@ function remove(item: Progress) {
                 <ElButton text :icon="VideoPlay" :disabled="disabled" :aria-label="`继续：${item.name}`"
                           @click="perform(()=>current!.continueFromPanel(item))"/>
               </ElTooltip>
-              <ElTooltip v-bind="actionTip" :content="!item.upload_id?'移除待登记文件':item.terminal?'移出面板':'取消上传'">
+              <ElTooltip v-bind="actionTip" :content="item.state==='名称冲突'?'取消':!item.upload_id?'移除待登记文件':item.terminal?'移出面板':'取消上传'">
                 <span>
-                  <ElButton text :icon="Close" :aria-label="`移除：${item.name}`" @click="remove(item)"/>
+                  <ElButton text :icon="Close" :aria-label="item.state==='名称冲突' ? `取消：${item.name}` : `移除：${item.name}`" @click="remove(item)"/>
                 </span>
               </ElTooltip>
             </div>
@@ -164,6 +197,7 @@ function remove(item: Progress) {
       </div>
     </aside>
   </template>
+  <DriveOperationDialog v-if="target && drive" :operation="target" :drive="drive" @close="closePicker"/>
   <OperationDialog v-if="operation" :operation="operation" @close="operation=null"/>
 </template>
 

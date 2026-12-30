@@ -14,7 +14,7 @@ import { profile, INSTANCE, ID, json, me } from './support.mjs';
 const U='30000000-0000-4000-8000-000000000001', C='40000000-0000-4000-8000-000000000001';
 const SHA='a'.repeat(64), time=now();
 const binding={origin:'https://localhost',instance_id:INSTANCE,user_id:ID};
-const base={id:U,instance_id:INSTANCE,client_upload_id:C,space_id:ID,parent_id:ID,name:'test.txt',original_parent_id:ID,original_name:'test.txt',history_hidden_at:null,target_path:{status:'available',segments:['test.txt']},length:'3',offset:'0',expected_sha256:SHA,actual_sha256:null,state:'OPEN',result_node_id:null,result_deleted_at:null,created_at:time,last_progress_at:time,expires_at:'2099-01-01T00:00:00.000000Z',terminal_at:null,last_error:null,max_patch_bytes:8*BLOCK};
+const base={id:U,instance_id:INSTANCE,client_upload_id:C,space_id:ID,parent_id:ID,name:'test.txt',original_parent_id:ID,original_name:'test.txt',target_path:{status:'available',segments:['test.txt']},length:'3',offset:'0',expected_sha256:SHA,actual_sha256:null,state:'OPEN',result_node_id:null,result_deleted_at:null,created_at:time,last_progress_at:time,expires_at:'2099-01-01T00:00:00.000000Z',terminal_at:null,last_error:null,max_patch_bytes:8*BLOCK};
 const rec={...binding,record_version:1,client_upload_id:C,upload_id:U,space_id:ID,parent_id:ID,name:'test.txt',size:'3',sha256:SHA,confirmed_offset:'0',state:'OPEN',created_at:time,updated_at:time};
 const h=u=>({offset:u.offset,length:u.length,state:u.state,expires_at:u.expires_at});
 function fixture(overrides={}) {
@@ -68,6 +68,19 @@ test('initial persistence failure prevents create and later failure prevents mor
 test('unknown creation reconciles by key without replay or replacement; absent match stops resume',async()=>{
  const f=fixture({create:async()=>{f.calls.push('create');throw Error('lost');}});f.store.enqueue([new File(['abc'],'test.txt')],{space_id:ID,id:ID});await f.store.start();assert.equal(f.calls.filter(c=>c==='create').length,1);assert.equal(f.store.queue.length,0);
  const g=fixture({list:async()=>({items:[],next_cursor:null})});await assert.rejects(g.store.resume({...rec,upload_id:null},new File(['abc'],'test.txt')),/未找到/);assert.equal(g.calls.length,0);
+});
+test('a conflicting creation key is queried once and retained without a replacement POST',async()=>{
+ const f=fixture({
+  create:async r=>{f.calls.push(['create',r.client_upload_id]);throw new ApiError('rejected',409,'UPLOAD_KEY_CONFLICT');},
+  list:async(_cursor,_signal,key)=>{f.calls.push(['query',key]);return {items:[],next_cursor:null};}
+ });
+ f.store.enqueue([new File(['abc'],'test.txt')],{space_id:ID,id:ID});
+ await f.store.start();
+ const key=f.rows[0].client_upload_id;
+ assert.deepEqual(f.calls,[['create',key],['query',key]]);
+ assert.equal(f.rows.at(-1).state,'UNCERTAIN');
+ assert.equal(f.store.queue.length,0);
+ f.store.destroy();
 });
 test('resume rejects wrong source before server writes and uses authoritative offset, not saved hint',async()=>{
  const f=fixture();await assert.rejects(f.store.resume(rec,new File(['longer'],'test.txt')),/长度不同/);assert.equal(f.calls.length,0);
@@ -180,8 +193,9 @@ test('application transfer ownership is stable for a binding and destroyed on id
  const owner=new TransferSession(new ApiClient(binding.origin,async()=>{throw Error('unexpected request');}),value=>pending.push(value));
  const first=owner.get({...profile,instance_id:INSTANCE});first.enqueue([new File(['a'],'queued.txt')],{space_id:ID,id:ID});
  assert.equal(owner.get({...profile,instance_id:INSTANCE}),first);owner.pause();assert.equal(first.queue.length,1);assert.equal(owner.pending,true);assert.equal(pending.at(-1),true);
- const second=owner.get({...profile,id:U,instance_id:INSTANCE});assert.notEqual(second,first);assert.equal(first.queue.length,0);
- owner.clear();assert.equal(owner.pending,false);assert.equal(pending.at(-1),false);assert.notEqual(owner.get({...profile,id:U,instance_id:INSTANCE}),second);
+ const second=owner.get({...profile,instance_id:U});assert.notEqual(second,first);assert.equal(first.queue.length,0);
+ const third=owner.get({...profile,id:U,instance_id:U});assert.notEqual(third,second);
+ owner.clear();assert.equal(owner.pending,false);assert.equal(pending.at(-1),false);assert.notEqual(owner.get({...profile,id:U,instance_id:U}),third);
 });
 
 
@@ -207,16 +221,32 @@ test('same-page continuation reuses the digest of the retained File, reconciles 
  assert.equal(f.calls.filter(c=>c==='create').length,1);
 });
 
-test('history hide reconciles unknown once and refuses cancellation racing completion',async()=>{
- const f=fixture();let hides=0;f.set({...base,state:'CANCELLED',terminal_at:time});
- f.api.hide=async()=>{hides++;f.set({...base,state:'CANCELLED',terminal_at:time,history_hidden_at:time});throw new ApiError('unknown');};
- await f.store.hideServer(U);assert.equal(hides,1);assert.match(f.store.notice,/已隐藏/);
+test('history deletion uses a bodyless DELETE with no condition and requires 204',async()=>{
+ const signal = new AbortController().signal;
+ let status=204;
+ const api=new TransferApi(new ApiClient(binding.origin,async(path,init)=>{
+  assert.equal(path,'/api/v1/uploads/'+U+'/history');
+  assert.equal(init.method,'DELETE');
+  assert.equal(init.body,undefined);
+  assert.equal(init.headers.has('If-Match'),false);
+  return status===204?new Response(null,{status}):json({});
+ }),binding);
+ await api.deleteHistory(U,signal);
+ status=200;
+ await assert.rejects(api.deleteHistory(U,signal),e=>e.kind==='unknown');
+});
+
+test('history deletion reconciles unknown once without treating 404 as success; cancellation racing completion preserves history',async()=>{
+ const f=fixture();let deletions=0;f.set({...base,state:'CANCELLED',terminal_at:time});
+ f.api.deleteHistory=async()=>{deletions++;f.api.get=async()=>{f.calls.push('missing');throw new ApiError('rejected',404,'NOT_FOUND');};throw new ApiError('unknown');};
+ await assert.rejects(f.store.deleteHistory(U),e=>e.kind==='unknown');
+ assert.deepEqual(f.calls,['get','missing']);assert.equal(deletions,1);
  const g=fixture();g.api.cancel=async()=>g.set({...base,state:'COMPLETED',offset:'3',actual_sha256:SHA,result_node_id:U,terminal_at:time});
- g.api.hide=async()=>{hides++;};await assert.rejects(g.store.hideServer(U,true),/取消未确认/);assert.equal(hides,1);
+ g.api.deleteHistory=async()=>{deletions++;};await assert.rejects(g.store.deleteHistory(U,true),/取消未确认/);assert.equal(deletions,1);
 });
 
 test('upload presentation fields are required and immutable creation target differs from last target',()=>{
- for(const key of ['original_parent_id','original_name','history_hidden_at','target_path']){const value={...base};delete value[key];assert.throws(()=>upload(value));}
+ for(const key of ['original_parent_id','original_name','target_path']){const value={...base};delete value[key];assert.throws(()=>upload(value));}
  assert.throws(()=>upload({...base,target_path:{status:'available',segments:[]}}));
  assert.throws(()=>upload({...base,target_path:{status:'unavailable',segments:['secret']}}));
  assert.throws(()=>upload({...base,history_hidden_at:time}));
@@ -297,11 +327,11 @@ test('failed priority verification never aborts the active upload',async()=>{
  release();await work;assert.equal(f.store.queue.length,0);
 });
 
-test('cancel-and-hide failure keeps confirmed cancelled state and only reattempts hide on explicit request',async()=>{
- const f=fixture();f.api.patch=async()=>{throw new ApiError('unknown');};let hides=0;f.api.hide=async()=>{hides++;throw new ApiError('unknown');};
+test('history deletion failure keeps confirmed cancelled state and only reattempts deletion on explicit request',async()=>{
+ const f=fixture();f.api.patch=async()=>{throw new ApiError('unknown');};let deletions=0;f.api.deleteHistory=async()=>{deletions++;throw new ApiError('unknown');};
  f.store.enqueue([new File(['abc'],'test.txt')],{space_id:ID,id:ID});await f.store.start();const item=f.store.progress[0];
- await assert.rejects(f.store.cancelItem(item));assert.equal(item.state,'已取消');assert.equal(item.terminal,true);assert.equal(f.store.queue.length,0);assert.equal(f.calls.filter(c=>c==='cancel').length,1);assert.equal(hides,1);
- f.api.hide=async()=>{hides++;};await f.store.hideServer(item.upload_id);assert.equal(hides,2);assert.equal(f.calls.filter(c=>c==='cancel').length,1);
+ await assert.rejects(f.store.cancelItem(item));assert.equal(item.state,'已取消');assert.equal(item.terminal,true);assert.equal(f.store.queue.length,0);assert.equal(f.calls.filter(c=>c==='cancel').length,1);assert.equal(deletions,1);
+ f.api.deleteHistory=async()=>{deletions++;};await f.store.deleteHistory(item.upload_id);assert.equal(deletions,2);assert.equal(f.calls.filter(c=>c==='cancel').length,1);
 });
 
 test('identity failure does not automatically retry the scheduler',async()=>{
@@ -868,4 +898,102 @@ test('a rejected PATCH breaks the fast streak, then the retry uses the queried o
   await f.store.start();
   assert.deepEqual(sizes,[1,1,1,1,2]);
   assert.equal(f.calls.filter(c=>c==='head').length,2);
+});
+
+test('confirmed deletion wakes registration blocked by user or instance record limits',async()=>{
+ for(const reason of ['USER_RECORDS','INSTANCE_RECORDS']){
+  let full=true,reads=0;
+  const f=fixture();
+  f.set({...base,state:'CANCELLED',terminal_at:time});
+  const create=f.api.create;
+  f.api.capacity=async()=>{reads++;return {active:'0',activeLimit:2,records:full?'1':'0',recordLimit:reason==='USER_RECORDS'?1:0};};
+  f.api.create=async r=>{if(full)throw new ApiError('rejected',429,'UPLOAD_LIMIT_REACHED',reason);return create(r);};
+  f.api.deleteHistory=async()=>{full=false;};
+  f.store.enqueue([new File(['abc'],'new.txt')],{space_id:ID,id:ID});
+  await f.store.start();
+  assert.equal(f.store.progress[0].state,'待登记');
+  await f.store.deleteHistory(U);
+  await f.store.start();
+  assert.ok(reads>=2);
+  assert.equal(f.calls.filter(c=>c==='create').length,1);
+  assert.equal(f.calls.filter(c=>c==='complete').length,1);
+  f.store.destroy();
+ }
+});
+
+test('registration conflict keeps only a local file, uses a fresh key and reuses the digest after rename', async () => {
+ const f=fixture(), create=f.api.create, keys=[];
+ let hashes=0;
+ const store=new TransferStore(f.api,f.records,async()=>{hashes++;return SHA;},async(_r,a)=>a());
+ const outcomes=[];
+ store.onOutcome((name,kind)=>outcomes.push([name,kind]));
+ f.api.create=async r=>{
+  keys.push(r.client_upload_id);
+  assert.equal(f.rows.at(-1).client_upload_id,r.client_upload_id);
+  if(r.name==='test.txt')throw new ApiError('rejected',409,'NAME_CONFLICT');
+  return create(r);
+ };
+ store.enqueue([new File(['abc'],'test.txt')],{space_id:ID,id:ID});
+ await store.start();
+ const job=store.queue[0];
+ assert.equal(job.progress.state,'名称冲突');
+ assert.deepEqual(outcomes,[['test.txt','conflict']]);
+ assert.equal(job.progress.client_upload_id,undefined);
+ assert.equal(job.record,undefined);
+ assert.deepEqual(f.calls,['remove']);
+ await store.start();
+ assert.equal(keys.length,1);
+ await store.changeTarget(job,{space_id:ID,id:ID},'new.txt');
+ await store.start();
+ assert.equal(hashes,1);
+ assert.equal(new Set(keys).size,2);
+ assert.equal(store.queue.length,0);
+ assert.equal(job.progress.state,'上传完成');
+ store.destroy();
+});
+
+test('local conflict cancellation does not send any server write or retry other conflicts', async () => {
+ const f=fixture({create:async()=>{throw new ApiError('rejected',409,'NAME_CONFLICT');}});
+ f.store.enqueue([new File(['abc'],'a'),new File(['abc'],'b')],{space_id:ID,id:ID});
+ await f.store.start();
+ assert.equal(f.store.progress.length,2);
+ f.store.pause();
+ assert.ok(f.store.progress.every(p=>p.state==='名称冲突'));
+ for(const item of f.store.progress)await f.store.cancelItem(item);
+ assert.deepEqual(f.calls,['remove','remove']);
+ assert.equal(f.store.pending,false);
+ assert.equal(f.store.progress.length,0);
+ f.store.destroy();
+});
+
+test('creation key query uses only client_upload_id', async () => {
+ const api=new TransferApi(new ApiClient(binding.origin, async path=>{
+  assert.equal(path,'/api/v1/uploads?client_upload_id='+C);
+  return json({items:[],next_cursor:null});
+ }),binding);
+ assert.deepEqual((await api.list(undefined,undefined,C)).items,[]);
+});
+
+test('a record limit after renaming preserves the verified file until a slot opens',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const f=fixture(), create=f.api.create;
+ let hashes=0,attempts=0;
+ f.store.hash=async()=>{hashes++;return SHA;};
+ f.api.create=async r=>{
+  attempts++;
+  if(attempts===1)throw new ApiError('rejected',409,'NAME_CONFLICT');
+  if(attempts===2)throw new ApiError('rejected',429,'UPLOAD_LIMIT_REACHED','INSTANCE_RECORDS');
+  return create(r);
+ };
+ f.store.enqueue([new File(['abc'],'first.txt')],{space_id:ID,id:ID});
+ await f.store.start();
+ await f.store.changeTarget(f.store.queue[0],{space_id:ID,id:ID},'second.txt');
+ await f.store.start();
+ assert.equal(f.store.progress[0].state,'待登记');
+ t.mock.timers.tick(60000);
+ await f.store.start();
+ assert.equal(attempts,3);
+ assert.equal(hashes,1);
+ assert.equal(f.store.progress[0].state,'上传完成');
+ f.store.destroy();
 });

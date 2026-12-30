@@ -15,6 +15,17 @@ test('bootstrap binds only a verified me result to origin, instance and user', a
   assert.deepEqual(paths, ['/api/v1/users/me']);
   store.invalidate(); assert.equal(store.state.user, null); assert.equal(store.state.binding, null);
 });
+test('a replacement instance changes the identity epoch even with the same user ID', async () => {
+  let instance = INSTANCE;
+  const store = new IdentityStore(new ApiClient('https://localhost', async () =>
+    json({...profile, instance_id:instance},200,{etag:tag})));
+  await store.refresh();
+  const epoch = store.state.epoch;
+  instance = crypto.randomUUID();
+  await store.refreshAutomatically();
+  assert.equal(store.state.binding, `https://localhost|${instance}|${ID}`);
+  assert.equal(store.state.epoch, epoch+1);
+});
 test('login obtains instance identity through me; no bearer token or credential persistence', async () => {
   const calls = [];
   const store = new IdentityStore(new ApiClient('https://localhost', async (path, init) => {

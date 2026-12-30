@@ -27,8 +27,7 @@ function submit() {
         try {
             const result = props.operation.action();
             busy.value = true;
-            emit('close');
-            void result.catch(cause => notify(describeFailure(cause), 'error'));
+            void result.catch(cause => notify(describeFailure(cause), 'error')).finally(() => emit('close'));
         } catch (cause) {
             notify(describeFailure(cause), 'error');
         }
@@ -37,7 +36,7 @@ function submit() {
 </script>
 <template>
   <Dialog v-model="visible" :title="operation.title" :confirm-label="operation.label" :busy="busy"
-          :confirm-disabled="!!confirmDisabled" @confirm="submit" @closed="emit('close')">
+          :confirm-disabled="!!confirmDisabled" @confirm="submit" @close="emit('close')">
     <p v-if="operation.message">{{ operation.message }}</p>
     <slot/>
   </Dialog>

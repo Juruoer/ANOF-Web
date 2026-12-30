@@ -78,7 +78,11 @@ test.describe('per-user admission', () => {
         await expect(rows).toHaveCount(3);
         await expect(pending(page)).toHaveCount(0);
         expect((await history(page)).map(u => u.name).sort()).toEqual(['queued-1.txt','queued-2.txt','queued-3.txt']);
-        expect((await capacity(page)).record_count).toBe('4');
+        const after = await capacity(page);
+        expect(after.record_count).toBe('3');
+        expect(after.active_count).toBe('2');
+        const removed = first.find(u => u.name === 'queued-0.txt');
+        expect(await page.evaluate(async id => (await fetch('/api/v1/uploads/'+id)).status, removed.id)).toBe(404);
     });
 });
 

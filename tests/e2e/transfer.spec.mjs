@@ -126,11 +126,18 @@ test('controlled lost create and complete responses reconcile without replay or 
 
 test('READY conflict needs explicit target decision; deleted result stays historical; server rejects wrong digest',async({page,site})=>{
  await login(page,site.origin);const space=await allowance(page);await open(page);await target(page);
- await publish(page,'conflict.txt',Buffer.from('first'));
+ // Occupy the name after admission so this exercises publication rather than registration.
+ const gate=Promise.withResolvers(), reached=Promise.withResolvers();
+ await page.route('**/api/v1/uploads/*/complete',async route=>{reached.resolve();await gate.promise;await route.continue();},{times:1});
  await enqueue(page,'conflict.txt',Buffer.from('second'));
- await expect(rows(page).filter({hasText:'conflict.txt'}).filter({hasText:'已暂停'})).toBeVisible();
- const ready=row(page,'conflict.txt').filter({hasText:'已暂停'});
- await ready.getByRole('button',{name:'修改完成目标'}).click();await panel(page).getByLabel('名称',{exact:true}).fill('resolved.txt');await panel(page).getByRole('button',{name:'目标：个人空间',exact:true}).click();await expect(panel(page).getByRole('navigation',{name:'当前目标路径'})).toBeVisible();await panel(page).getByRole('button',{name:'使用所选目录再次完成'}).click();lastName.set(page,'resolved.txt');
+ await reached.promise;
+ try {
+  expect((await api(page,'/api/v1/nodes','POST',{space_id:space.id,parent_id:space.root_node_id,name:'conflict.txt'})).status).toBe(201);
+ } finally { gate.resolve(); }
+ await expect(rows(page).filter({hasText:'conflict.txt'}).filter({hasText:'名称冲突'})).toBeVisible();
+ await expect(notice(page,'文件 conflict.txt 名称冲突，请在上传面板中修改')).toBeVisible();
+ const ready=row(page,'conflict.txt').filter({hasText:'名称冲突'});
+ await ready.getByRole('button',{name:'修改完成目标'}).click();await panel(page).getByLabel('名称',{exact:true}).fill('resolved.txt');await expect(panel(page).getByRole('navigation',{name:'当前目标路径'})).toBeVisible();await panel(page).getByRole('button',{name:'使用所选目录再次完成'}).click();lastName.set(page,'resolved.txt');
  await completed(page);
  const href=await uploadHref(page);const node=href.slice(0,-8);
  const n=await api(page,node);const trash=await api(page,node,'DELETE',undefined,n.etag);expect(trash.status).toBe(200);
@@ -217,7 +224,7 @@ test('controlled Worker backpressure pauses and logout retires work without auto
 });
 
 test('unknown server cancel reconciles without replay and local deletion cannot cancel again',async({page,site})=>{
- await page.addInitScript(()=>{const original=window.fetch;window.fetch=async(...args)=>{if(args[1]?.method==='PATCH')throw new TypeError('Controlled unsent PATCH');if(args[1]?.method==='PUT'&&String(args[0]).endsWith('/history'))throw new TypeError('Controlled hide failure');const response=await original(...args);if(args[1]?.method==='DELETE'&&String(args[0]).includes('/uploads/')){await response.arrayBuffer();throw new TypeError('Controlled cancel response loss');}return response;};});
+ await page.addInitScript(()=>{const original=window.fetch;window.fetch=async(...args)=>{if(args[1]?.method==='PATCH')throw new TypeError('Controlled unsent PATCH');if(args[1]?.method==='DELETE'&&String(args[0]).endsWith('/history'))throw new TypeError('Controlled history deletion failure');const response=await original(...args);if(args[1]?.method==='DELETE'&&String(args[0]).includes('/uploads/')){await response.arrayBuffer();throw new TypeError('Controlled cancel response loss');}return response;};});
  await login(page,site.origin);await open(page);await target(page);
  await enqueue(page,'cancel.txt',Buffer.from('cancel'));await expect(notice(page, '操作结果未知')).toContainText('操作结果未知');
  let deletes=0;page.on('request',r=>{if(r.method()==='DELETE')deletes++;});
@@ -358,14 +365,14 @@ test('panel pause and explicit cancellation preserve server responsibility and r
  await login(page,site.origin);await open(page);await target(page);await enqueue(page,'panel-cancel.txt',Buffer.from('abc'));
  await expect(notice(page, '操作结果未知')).toContainText('操作结果未知');
  await page.getByRole('menuitem',{name:'个人中心',exact:true}).click();
- const floating=page.getByRole('complementary',{name:'上传悬浮面板'});let deletes=0;
- page.on('request',r=>{if(r.method()==='DELETE'&&r.url().includes('/uploads/'))deletes++;});
- await floating.getByRole('button',{name:'移除：panel-cancel.txt',exact:true}).click();await page.getByRole('button',{name:'取消',exact:true}).click();expect(deletes).toBe(0);
+ const floating=page.getByRole('complementary',{name:'上传悬浮面板'});const deletes=[];
+ page.on('request',r=>{if(r.method()==='DELETE'&&r.url().includes('/uploads/'))deletes.push(r.url().endsWith('/history')?'history':'cancel');});
+ await floating.getByRole('button',{name:'移除：panel-cancel.txt',exact:true}).click();await page.getByRole('button',{name:'取消',exact:true}).click();expect(deletes).toEqual([]);
  await floating.getByRole('button',{name:'移除：panel-cancel.txt',exact:true}).click();await page.getByRole('dialog',{name:'取消上传',exact:true}).getByRole('button',{name:'确认',exact:true}).click();
- await expect(floating.getByText('panel-cancel.txt',{exact:true})).toHaveCount(0);await expect.poll(()=>deletes).toBe(1);expect(deletes).toBe(1);
- expect((await api(page,'/api/v1/uploads?limit=100')).body.items).toEqual([]);const cancelled=(await localRows(page))[0];expect((await api(page,`/api/v1/uploads/${cancelled.upload_id}`)).body.state).toBe('CANCELLED');
+ await expect(floating.getByText('panel-cancel.txt',{exact:true})).toHaveCount(0);expect(deletes).toEqual(['cancel','history']);
+ expect((await api(page,'/api/v1/uploads?limit=100')).body.items).toEqual([]);const cancelled=(await localRows(page))[0];expect(cancelled.state).toBe('CANCELLED');expect((await api(page,`/api/v1/uploads/${cancelled.upload_id}`)).status).toBe(404);
  await page.evaluate(()=>{window.Worker=class{postMessage(){} terminate(){}};});await open(page);await target(page);await enqueue(page,'queued-only.txt',Buffer.from('queued'));
- await expect(floating).toHaveCount(0);await expect(row(page,'queued-only.txt')).toHaveCount(0);expect(deletes).toBe(1);
+ await expect(floating).toHaveCount(0);await expect(row(page,'queued-only.txt')).toHaveCount(0);expect(deletes).toEqual(['cancel','history']);
 });
 
 test('self deletion releases a retained upload and revokes two independent member sessions',async({page,site})=>{
@@ -501,4 +508,74 @@ test('paused uploads resume after reload and a new login, closing the dialog bef
     await downloaded(page, bytes, name);
   }
   expect((await api(page,'/api/v1/uploads?limit=100')).body.items).toHaveLength(2);
+});
+
+test.describe('record capacity',()=>{
+ test.use({admissionLimit:'records'});
+ test('deleting a terminal upload releases a record slot and admits the waiting file',async({page,site})=>{
+  await login(page,site.origin);await open(page);await target(page);
+  await publish(page,'first.txt',Buffer.from('first'));
+  const first=(await api(page,'/api/v1/uploads?limit=100')).body.items[0];
+  await enqueue(page,'second.txt',Buffer.from('second'));
+  await expect(page.locator('.upload-panel li').filter({hasText:'second.txt'})).toContainText('待登记');
+  await rowAction(page,row(page,'first.txt'),'删除记录');
+  await page.getByRole('button',{name:'确认删除记录'}).click();
+  await completed(page,'second.txt');
+  expect((await api(page,'/api/v1/uploads?limit=100')).body.items.map(u=>u.name)).toEqual(['second.txt']);
+  expect((await api(page,'/api/v1/nodes/'+first.result_node_id)).status).toBe(200);
+  expect((await api(page,'/api/v1/users/me/upload-capacity')).body.record_count).toBe('1');
+ });
+});
+
+test('registration conflicts stay local while a sibling hits READY and another file completes',async({page,site})=>{
+ await countFileDigests(page);
+ await login(page,site.origin);
+ const space=await allowance(page);
+ const occupy=async name=>expect((await api(page,'/api/v1/nodes','POST',{
+  space_id:space.id,parent_id:space.root_node_id,name
+ })).status).toBe(201);
+ await occupy('rename.txt');
+ await occupy('remove.txt');
+ await open(page);
+ await target(page);
+ const keys=[], writes=[];
+ page.on('request',r=>{
+  if(r.method()==='POST' && r.url().endsWith('/uploads'))keys.push(r.postDataJSON().client_upload_id);
+  if(['DELETE','PATCH'].includes(r.method()))writes.push(r.method());
+ });
+ const gate=Promise.withResolvers(), reached=Promise.withResolvers();
+ await page.route('**/api/v1/uploads/*/complete',async route=>{
+  reached.resolve();await gate.promise;await route.continue();
+ },{times:1});
+ const names=['rename.txt','remove.txt','late.txt','ok.txt'];
+ await page.getByLabel('选择上传文件').setInputFiles(names.map(name=>({name,mimeType:'text/plain',buffer:Buffer.from(name)})));
+ await page.getByRole('button',{name:'确认上传'}).click();
+ await reached.promise;
+ try {await occupy('late.txt');}finally{gate.resolve();}
+ await open(page);
+ await completed(page,'ok.txt');
+ await expect(row(page,'late.txt')).toContainText('名称冲突');
+ await expect(rows(page)).toHaveCount(2);
+ const floating=page.locator('.upload-panel');
+ await expect(floating.locator('li').filter({hasText:'名称冲突'})).toHaveCount(3);
+ await floating.getByRole('button',{name:'取消：remove.txt'}).click();
+ await expect(floating).not.toContainText('remove.txt');
+ expect(writes).toEqual(['PATCH','PATCH']);
+ const change=async (before,after)=>{
+  await floating.getByRole('button',{name:'修改目标：'+before}).click();
+  const dialog=page.getByRole('dialog',{name:'修改目标'});
+  await expect(dialog.getByRole('navigation',{name:'当前目标路径'})).toBeVisible();
+  await expect(dialog.getByLabel('名称',{exact:true})).toHaveValue(before);
+  await dialog.getByLabel('名称',{exact:true}).fill(after);
+  await dialog.getByRole('button',{name:'确认',exact:true}).click();
+  await completed(page,after);
+ };
+ await change('late.txt','published.txt');
+ expect(writes).toHaveLength(2);
+ await change('rename.txt','registered.txt');
+ expect(writes).toEqual(['PATCH','PATCH','PATCH']);
+ expect(keys.length).toBe(5);
+ expect(new Set(keys).size).toBe(5);
+ expect(await page.evaluate(()=>window.hashRuns)).toBe(4);
+ await expect(rows(page)).toHaveCount(3);
 });

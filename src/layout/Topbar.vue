@@ -24,7 +24,7 @@ const sections = [
     {route: 'account', label: '个人中心', icon: User},
 ] as const;
 const active = computed(() => {
-    if (driveSection(props.route)) return 'private/files';
+    if (driveSection(props.route) || props.route === 'shares') return 'private/files';
     if (adminSection(props.route) || ['account', 'password', 'capacity'].includes(props.route)) return 'account';
     return props.route === 'upload' ? 'transfers' : props.route;
 });
@@ -58,7 +58,7 @@ function searchKey(event: Event) {
       <a class="brand" href="https://github.com/Juruoer/ANOF" target="_blank" rel="noopener noreferrer">ANOF</a>
     </h1>
     <form v-if="authenticated" class="global-search" @submit.prevent="search">
-      <ElInput v-model="query" aria-label="按名称搜索所选空间" placeholder="按名称搜索（回车）"
+      <ElInput v-model="query" aria-label="按名称搜索所选空间" placeholder="按名称搜索"
                :prefix-icon="Search"
                @keydown="searchKey">
         <template #prepend>

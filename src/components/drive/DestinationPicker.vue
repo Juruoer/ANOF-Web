@@ -1,11 +1,13 @@
 <script setup lang="ts">
+import Placeholder from '../../components/skeleton/Placeholder.vue';
+import {onMounted} from 'vue';
 import {ElButton} from 'element-plus';
 import {useDestinationPicker} from '../../drive/picker.ts';
 import type {DriveApi} from '../../drive/api.ts';
 import type {Node, Space} from '../../drive/protocol.ts';
 import DirectoryBreadcrumb from './DirectoryBreadcrumb.vue';
 
-const props = defineProps<{ api: DriveApi; spaces: Space[] }>();
+const props = defineProps<{ api: DriveApi; spaces: Space[]; initial?: string | undefined }>();
 const emit = defineEmits<{ select: [node: Node | null] }>();
 const {
     state,
@@ -14,20 +16,21 @@ const {
     refresh
 } = useDestinationPicker(props.api, () => props.spaces, node => emit('select', node));
 defineExpose({refresh});
+onMounted(() => { if (props.initial) void open(props.initial); });
 
 function spaceKind(id: string) {
     return props.spaces.find(space => space.id === id)?.kind;
 }
 </script>
 <template>
-  <fieldset>
+  <fieldset :aria-busy="state.kind==='loading'">
     <legend>选择目标目录</legend>
     <div v-if="state.kind==='spaces'" class="dialog-actions">
       <ElButton v-for="space in spaces" :key="space.id" @click="open(space.root_node_id)">
         {{ space.kind === 'private' ? '目标：个人空间' : '目标：公共空间' }}
       </ElButton>
     </div>
-    <p v-else-if="state.kind==='loading'">正在读取目标目录…</p>
+    <Placeholder v-else-if="state.kind==='loading'" :lines="4"/>
     <template v-else-if="state.kind==='error'">
       <ElButton @click="showSpaces()">重新选择目标空间</ElButton>
     </template>

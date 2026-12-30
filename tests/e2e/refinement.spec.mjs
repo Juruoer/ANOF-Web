@@ -42,7 +42,7 @@ test('server admission precedes payload; priority, page-wide pause and resume sh
  expect(await page.evaluate(()=>window.createdNames.length)).toBe(2);
 });
 
-test('user batch disable rejects administrator and reports each selected account',async({page,site})=>{
+test('user batch disable skips administrator and summarizes selected accounts',async({page,site})=>{
  await login(page,site.origin);
  const inviteSecret=await page.evaluate(async()=>{const headers={'Content-Type':'application/json','X-ANOF-Request':'1'};const invite=await(await fetch('/api/v1/admin/invites',{method:'POST',headers,body:'{}'})).json();const response=await fetch('/api/v1/auth/register',{method:'POST',headers,body:JSON.stringify({login:'batch_member',display_name:'Batch Member',password:'batch-password-123',invite_token:invite.token,credential_mode:'cookie'})});if(!response.ok)throw Error('Registration fixture failed');return invite.token;});
  site.secrets.push('batch-password-123',inviteSecret);await page.locator('.sidebar .el-sub-menu__title').click();
@@ -67,7 +67,20 @@ test('eighteen files receive confirmed history and panel entries as upload slots
  await page.getByRole('dialog',{name:'上传文件'}).getByRole('button',{name:'确认',exact:true}).click();
  await page.getByRole('menuitem',{name:'上传管理',exact:true}).click();
  const rows=page.locator('.transfers .el-table__body-wrapper tr');
- for(const file of files)await expect(rows.filter({hasText:file.name})).toContainText('上传完成');
+ for(const [index,file] of files.entries()){
+  try { await expect(rows.filter({hasText:file.name})).toContainText('上传完成'); }
+  catch(error){
+   const counts=await page.evaluate(async()=>{
+    const data=await (await fetch('/api/v1/uploads?limit=100')).json();
+    const tasks=data.items??[];
+    return {total:tasks.length,completed:tasks.filter(u=>u.state==='COMPLETED').length,
+      invalidTimes:tasks.filter(u=>u.last_progress_at<u.created_at||u.terminal_at&&u.terminal_at<u.created_at).length,
+      paused:[...document.querySelectorAll('.upload-panel li')].filter(li=>li.textContent.includes('已暂停')).length};
+   }).catch(()=>null);
+   test.info().annotations.push({type:'safe-failure',description:'Upload diagnostic: '+JSON.stringify({index,creates,patches:events.filter(e=>e==='patch').length,counts})});
+   throw error;
+  }
+ }
  await expect(page.locator('.upload-panel header')).toContainText('18/18');
  expect(creates).toHaveLength(18);expect(creates.every(s=>s===201||s===202)).toBe(true);
  expect(events.indexOf('patch')).toBeGreaterThan(0);

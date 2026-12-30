@@ -4,6 +4,7 @@ import { ApiClient } from '../../src/api/client.ts';
 import { ApiError } from '../../src/api/errors.ts';
 import { AdminApi } from '../../src/setting/api.ts';
 import { AdminStore } from '../../src/setting/store.ts';
+import {quotaDefaults, quotaDefaultsTag, runtime} from '../../src/setting/overview.ts';
 import { adminUser, managedQuota, invite, createdInvite, storage, committedUsage, inputQuantity, inputInteger } from '../../src/setting/protocol.ts';
 import { ID, INSTANCE, profile, tag, json, fault } from './support.mjs';
 const SPACE = '30000000-0000-4000-8000-000000000001';
@@ -46,6 +47,14 @@ test('quantities are canonical decimal strings; invitation integer ranges are ex
   assert.equal(inputInteger('10000', 10000), 10000);
   for (const value of ['10001', '0', '1.1', '1e2']) assert.throws(() => inputInteger(value, 10000));
 });
+test('storage writes reject a previous instance or its conditional tag before sending', () => {
+  let writes = 0;
+  const api = new AdminApi(new ApiClient('https://localhost', async () => { writes++; }), administrator);
+  const value = storage(record, headers(storageTag), INSTANCE);
+  assert.throws(() => api.setStorage({...value,instance_id:OTHER}, '100'));
+  assert.throws(() => api.setStorage({...value,etag:`"storage-${OTHER}-9"`}, '100'));
+  assert.equal(writes,0);
+});
 test('storage usage adds only retained and reserved, never subsets', () => {
   const value = storage(record, headers(storageTag), INSTANCE);
   assert.equal(committedUsage(value), '9007199254740993');
@@ -87,7 +96,9 @@ test('management writes send original strong tags and decimal string limits', as
   assert.deepEqual(calls.map(([, init]) => init.headers.get('If-Match')), [tag, quotaTag, storageTag, null]);
   assert.equal(JSON.parse(calls[1][1].body).limit.bytes, '9007199254740993');
   assert.deepEqual(JSON.parse(calls[0][1].body), { enabled: false });
-  assert.equal(calls[3][1].method, 'DELETE');
+  assert.equal(calls[3][0], '/api/v1/admin/invites/' + OTHER + '/revoke');
+  assert.equal(calls[3][1].method, 'POST');
+  assert.equal(calls[3][1].body, undefined);
 });
 test('private quota navigation uses admin account metadata, never private node reads', async () => {
   const calls = [];
@@ -136,7 +147,7 @@ test('412 refreshes user detail and never automatically resubmits the new versio
 });
 test('unknown storage update stays unknown after reading back the desired value', async () => {
   let reads = 0, writes = 0; const value = storage(record, headers(storageTag), INSTANCE);
-  const api = { publicSpace: async () => SPACE, quota: async () => managed, storage: async () => { reads++; return value; } }; const store = new AdminStore(api);
+  const api = { publicSpace: async () => SPACE, quota: async () => managed, overview: async () => { reads++; return {storage:value}; } }; const store = new AdminStore(api);
   await store.go({ kind: 'resources' });
   await store.run(async () => { writes++; throw new ApiError('unknown'); }, 'success');
   assert.equal(reads, 2); assert.equal(writes, 1); assert.match(store.notice, /结果未知/); store.destroy();
@@ -170,7 +181,7 @@ test('batch disable reads eligible profiles and reconciles an unknown write with
     assert.deepEqual(writes, [[{...info, etag: tag}]]);
     assert.match(store.notice, /操作结果未知。账户当前已启用/);
     assert.match(store.notice, /用户已禁用/);
-    assert.match(store.notice, /无法禁用管理员/);
+    assert.match(store.notice, /禁用用户：结果未知 1 项，跳过 2 项/);
 });
 
 test('batch revocation reconciles unknown invites against one page and preserves locally skipped rows', async () => {
@@ -188,7 +199,7 @@ test('batch revocation reconciles unknown invites against one page and preserves
     assert.deepEqual(writes, [[OTHER, ID]]);
     assert.equal(reads, 3); // Original page, shared reconciliation read, refreshed list.
     assert.match(store.notice, /结果未知。当前页未查到该邀请/);
-    assert.match(store.notice, /结果未知。当前邀请尚未撤销/);
+    assert.match(store.notice, /撤销邀请：结果未知 2 项，跳过 1 项/);
     assert.match(store.notice, /跳过：已撤销/);
 });
 
@@ -212,46 +223,44 @@ test('invite reveal accepts used and revoked records but checks the requested ID
   }
 });
 
-test('invite history deletion checks the ID and timestamp and never revokes an active invitation', async () => {
-  const receipt = {id: OTHER, hidden_at: invitation.expires_at};
-  let reply = () => json(receipt);
-  const calls = [];
+test('invite deletion sends a bodyless DELETE, requires 204 and reports missing records', async () => {
+  let reply = () => new Response(null, {status:204});
   const api = new AdminApi(new ApiClient('https://localhost', async (path, init) => {
-    calls.push([path, init.method, init.headers.has('If-Match'), JSON.parse(init.body)]);
+    assert.equal(path, '/api/v1/admin/invites/' + OTHER + '/history');
+    assert.equal(init.method, 'DELETE');
+    assert.equal(init.body, undefined);
+    assert.equal(init.headers.has('If-Match'), false);
     return reply();
   }), administrator);
-  assert.deepEqual(await api.hideInvite(OTHER), receipt);
-  reply = () => fault(409, 'INVITE_STILL_VALID');
-  await assert.rejects(api.hideInvite(OTHER), e => e.kind === 'rejected' && e.code === 'INVITE_STILL_VALID');
-  for (const invalid of [{...receipt, id: SPACE}, {...receipt, hidden_at: null}, {...receipt, token: secret}]) {
-    reply = () => json(invalid);
-    await assert.rejects(api.hideInvite(OTHER), e => e.kind === 'unknown');
-  }
-  assert.deepEqual(calls, Array(5).fill(['/api/v1/admin/invites/' + OTHER + '/history', 'PUT', false, {hidden: true}]));
+  await api.deleteInvite(OTHER);
+  reply = () => fault(404, 'NOT_FOUND');
+  await assert.rejects(api.deleteInvite(OTHER), e => e.kind === 'rejected' && e.code === 'NOT_FOUND');
+  reply = () => json({id:OTHER});
+  await assert.rejects(api.deleteInvite(OTHER), e => e.kind === 'unknown');
 });
 
 test('batch invite deletion enforces target order, count and endpoint-specific rejection codes', async () => {
   const ids = [OTHER, SPACE, ID, INSTANCE];
   const results = [
     {id: OTHER, outcome: 'SUCCEEDED'},
-    {id: SPACE, outcome: 'REJECTED', code: 'INVITE_STILL_VALID'},
+    {id: SPACE, outcome: 'REJECTED', code: 'NOT_FOUND'},
     {id: ID, outcome: 'UNKNOWN', code: 'COMMIT_OUTCOME_UNKNOWN'},
     {id: INSTANCE, outcome: 'NOT_EXECUTED', code: 'COMMIT_OUTCOME_UNKNOWN'},
   ];
   let items = results;
   const api = new AdminApi(new ApiClient('https://localhost', async (path, init) => {
-    assert.equal(path, '/api/v1/admin/invites/batch/hide');
+    assert.equal(path, '/api/v1/admin/invites/batch/delete');
     assert.equal(init.method, 'POST');
     assert.equal(init.headers.has('If-Match'), false);
     assert.deepEqual(JSON.parse(init.body), {items: ids.map(invite_id => ({invite_id}))});
     return json({items});
   }), administrator);
-  assert.deepEqual(await api.hideInvites(ids), results);
+  assert.deepEqual(await api.deleteInvites(ids), results);
   for (const invalid of [[], [ID, ID], Array(101).fill(ID)]) {
-    assert.throws(() => api.hideInvites(invalid), e => e.kind === 'local');
+    assert.throws(() => api.deleteInvites(invalid), e => e.kind === 'local');
   }
   for (items of [results.slice(1), results.toReversed(), results.with(1, {...results[1], code: 'NAME_CONFLICT'})]) {
-    await assert.rejects(api.hideInvites(ids), e => e.kind === 'unknown');
+    await assert.rejects(api.deleteInvites(ids), e => e.kind === 'unknown');
   }
 });
 
@@ -294,15 +303,15 @@ test('batch deletion refreshes sorted first page and retries only unknown IDs on
       reads.push([cursor, sort]);
       return {items: writes.length ? [] : rows, next_cursor: 'next', as_of: profile.updated_at};
     },
-    hideInvites: async ids => {
+    deleteInvites: async ids => {
       writes.push(ids);
       return [
-        {id:OTHER, outcome:'SUCCEEDED'}, {id:SPACE, outcome:'REJECTED', code:'INVITE_STILL_VALID'},
+        {id:OTHER, outcome:'SUCCEEDED'}, {id:SPACE, outcome:'REJECTED', code:'NOT_FOUND'},
         {id:ID, outcome:'UNKNOWN', code:'COMMIT_OUTCOME_UNKNOWN'},
         {id:INSTANCE, outcome:'NOT_EXECUTED', code:'COMMIT_OUTCOME_UNKNOWN'}
       ];
     },
-    hideInvite: async id => { writes.push(id); return {id, hidden_at: invitation.expires_at}; }
+    deleteInvite: async id => { writes.push(id); }
   });
   await store.go({kind:'invites'});
   await store.setSort({by:'status', order:'asc'});
@@ -311,7 +320,7 @@ test('batch deletion refreshes sorted first page and retries only unknown IDs on
   assert.deepEqual(reads.at(-1), [undefined, {by:'status', order:'asc'}]);
   assert.equal(store.previous.length, 0);
   assert.match(store.notice, /已删除 1 项，拒绝 1 项，结果未知 1 项，未执行 1 项/);
-  assert.match(store.notice, /邀请仍有效/);
+  assert.match(store.notice, /资源不可见或已不存在/);
   assert.deepEqual(writes, [[OTHER,SPACE,ID,INSTANCE]]);
   assert.deepEqual(store.pendingDeletes, [ID]);
   assert.throws(() => store.retryDeletes([SPACE]));
@@ -348,4 +357,36 @@ test('a batch invitation deletion deadline refreshes the list without replaying 
   assert.deepEqual(store.pendingDeletes, [OTHER, SPACE]);
   assert.match(store.notice, /删除结果未知/);
   store.destroy();
+});
+
+test('default quotas preserve both groups and reject stale instance tags and invalid quantities before I/O',async()=>{
+ const limits={private:{bytes:'9223372036854775807',nodes:'1'},contribution:{bytes:'0',nodes:'9007199254740993'}};
+ const etag=`"qd.${INSTANCE}.9223372036854775807"`;
+ const calls=[];
+ const api=new AdminApi(new ApiClient('https://localhost',async(path,init)=>{
+  calls.push({path,method:init.method,condition:init.headers.get('If-Match'),body:init.body});
+  return json(limits,200,{etag});
+ }),administrator);
+ const signal=new AbortController().signal;
+ const current=await api.quotaDefaults(signal);
+ assert.deepEqual(current,{etag,limits});
+ await api.quotaDefaults(signal,current);
+ assert.deepEqual(calls.map(c=>c.method),['GET','PUT']);
+ assert.ok(calls.every(c=>c.path==='/api/v1/admin/quota-defaults'));
+ assert.equal(calls[1].condition,etag);
+ assert.deepEqual(JSON.parse(calls[1].body),limits);
+ for(const invalid of [etag.replace(INSTANCE,OTHER),'W/'+etag,'*',`"qd.${INSTANCE}.0"`,`"qd.${INSTANCE}.9223372036854775808"`]){
+  assert.throws(()=>quotaDefaultsTag(invalid,INSTANCE));
+  assert.throws(()=>api.quotaDefaults(signal,{limits,etag:invalid}));
+ }
+ for(const changes of [{nodes:'0'},{bytes:'01'},{nodes:1},{bytes:'9223372036854775808'},{extra:1}])
+  assert.throws(()=>quotaDefaults({...limits,private:{...limits.private,...changes}}));
+ assert.equal(calls.length,2);
+});
+
+test('runtime rejects invalid counts, extra fields and anonymous downloads outside total downloads',()=>{
+ const sample={concurrent_uploads:0,concurrent_downloads:3,anonymous_downloads:2,sampled_at:invitation.created_at};
+ assert.equal(runtime(sample).downloads,3);
+ for(const patch of [{anonymous_downloads:4},{concurrent_downloads:17},{concurrent_uploads:-1},{sampled_at:null},{total:5}])
+  assert.throws(()=>runtime({...sample,...patch}));
 });

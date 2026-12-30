@@ -9,11 +9,12 @@ import 'element-plus/es/components/dropdown-item/style/css';
 
 const props = defineProps<{
     actions: RowAction[];
+    locked?: boolean;
 }>();
 
 function activate(index: number) {
     const action = props.actions[index];
-    if (!action)
+    if (props.locked || !action)
         return;
     protectedAction(() => {
         if (action.disabled)
@@ -34,17 +35,17 @@ const vMainDisabled: ObjectDirective<HTMLElement, boolean> = {mounted: setMainDi
   <div v-if="actions.length" class="row-actions">
     <ElTooltip :disabled="!actions[0]!.disabled || !actions[0]!.reason" :content="actions[0]!.reason ?? ''">
       <span>
-        <ElDropdown v-if="actions.length > 1" v-main-disabled="!!actions[0]!.disabled"
+        <ElDropdown v-if="actions.length > 1" v-main-disabled="!!locked || !!actions[0]!.disabled" :disabled="!!locked"
                     split-button trigger="click" teleported @click="activate(0)" @command="activate">
           {{ actions[0]!.label }}
           <template #dropdown>
             <ElDropdownMenu>
               <ElDropdownItem v-for="(action, index) in actions.slice(1)" :key="index" :command="index + 1"
-                              :disabled="!!action.disabled" :title="action.reason">{{ action.label }}</ElDropdownItem>
+                              :disabled="locked || !!action.disabled" :title="action.reason">{{ action.label }}</ElDropdownItem>
             </ElDropdownMenu>
           </template>
         </ElDropdown>
-        <ElButton v-else :disabled="!!actions[0]!.disabled" @click="activate(0)">{{ actions[0]!.label }}</ElButton>
+        <ElButton v-else :disabled="locked || !!actions[0]!.disabled" @click="activate(0)">{{ actions[0]!.label }}</ElButton>
       </span>
     </ElTooltip>
   </div>

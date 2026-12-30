@@ -1,14 +1,14 @@
-<script setup lang="ts">
+<script setup lang="ts" generic="T extends {id: string; name: string}">
 import {computed} from 'vue';
 import {ArrowRight} from '@element-plus/icons-vue';
 import {ElBreadcrumb, ElBreadcrumbItem} from 'element-plus';
-import type {Node, Space} from '../../drive/protocol.ts';
+import type {Space} from '../../drive/protocol.ts';
 import 'element-plus/es/components/breadcrumb/style/css';
 import 'element-plus/es/components/breadcrumb-item/style/css';
 
-const props = defineProps<{ path: readonly Node[]; spaceKind?: Space['kind'] | undefined }>();
+const props = defineProps<{ path: readonly T[]; spaceKind?: Space['kind'] | undefined }>();
 const rootLabel = computed(() => props.spaceKind === 'private' ? '个人空间' : props.spaceKind === 'public' ? '公共空间' : '空间根目录');
-const emit = defineEmits<{ open: [node: Node] }>();
+const emit = defineEmits<{ open: [node: T] }>();
 </script>
 
 <template>

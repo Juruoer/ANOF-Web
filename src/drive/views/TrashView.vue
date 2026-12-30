@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import {ElButton} from 'element-plus';
 import DriveOperationDialog from '../../components/drive/DriveOperationDialog.vue';
 import DataTable from '../../components/DataTable.vue';
 import {computed} from 'vue';
@@ -8,7 +9,7 @@ import {cursorPagination, dateText, type TableOptions} from '../../components/ta
 import type {Trash} from '../protocol.ts';
 
 const {context} = defineProps<{ context: DrivePageContext }>();
-const {s, space, busy, operation, confirm} = context;
+const {s, space, busy, loading, error, operation, confirm} = context;
 const trashName = computed(() => space.value?.kind === 'public' ? '公共回收站' : '个人回收站');
 
 function trashBatch(items: Trash[], purge: boolean) {
@@ -55,10 +56,8 @@ const trashOptions = computed<TableOptions<Trash>>(() => ({
 
 <template>
   <div class="drive" :aria-busy="busy">
-    <p v-if="busy">{{ s.writing ? '正在处理，请勿重复提交。' : '正在读取…' }}</p>
-    <template v-else-if="!s.error && s.route.kind==='trash'">
-      <DataTable :options="trashOptions"/>
-    </template>
+    <ElButton v-if="error" @click="context.refresh">重试</ElButton>
+    <DataTable v-else :options="trashOptions" :loading="loading" :refreshing="busy"/>
     <DriveOperationDialog v-if="operation" :operation="operation" :drive="s.api" @close="operation=null"/>
   </div>
 </template>

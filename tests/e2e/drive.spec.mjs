@@ -209,6 +209,10 @@ test('publication refreshes the current directory and a same-account search in a
   await publishHere(page,'published.txt');
   await expect(row(other,'published.txt')).toBeVisible();
   expect(checks).toHaveLength(1);
+  await row(page,'published.txt').getByRole('checkbox').check();
+  await publishHere(page,'published-second.txt');
+  await expect(row(page,'published.txt').getByRole('checkbox')).toBeChecked();
+  await expect(drive(page)).toContainText('已选 1 项');
   await other.close();
   await open(page,'公共');
   await publishHere(page,'shared.txt');
@@ -280,4 +284,59 @@ test('directory copy creates one cross-space tree and exposes empty directories 
   await drive(page).getByRole('button',{name:'复制到所选目录'}).click();
   await expect(notice(page,'不能将目录移动或复制到自身')).toBeVisible();
   expect(copies).toHaveLength(3);
+});
+
+test('delayed table skeleton, safe refresh, failed read and retry preserve the view contract', async ({page,site}) => {
+  await login(page,site.origin);
+  const children = /\/api\/v1\/nodes\/[^/]+\/children\?/u;
+  const table = drive(page).locator('.data-table');
+  const skeleton = table.locator('.placeholder-row');
+  const hold = async () => {
+    const gate = Promise.withResolvers();
+    const seen = Promise.withResolvers();
+    await page.route(children, async route => {
+      seen.resolve();
+      await gate.promise;
+      await route.continue();
+    }, {times:1});
+    return {seen:seen.promise, release:gate.resolve};
+  };
+  const first = await hold();
+  await page.getByRole('menuitem',{name:'文件管理',exact:true}).click();
+  await first.seen;
+  await expect(table).toHaveAttribute('aria-busy','true');
+  await expect(table.locator('.el-table__header-wrapper')).toContainText('名称');
+  await expect(skeleton).toHaveCount(5);
+  await expect(table.locator('.el-skeleton.is-animated')).toHaveAttribute('aria-hidden','true');
+  await expect(table.locator('.el-table__body-wrapper input')).toHaveCount(0);
+  await expect(table).not.toContainText('没有可显示');
+  first.release();
+  await expect(table).toHaveAttribute('aria-busy','false');
+  await expect(skeleton).toHaveCount(0);
+  await expect(table).toContainText('没有可显示');
+  await drive(page).getByRole('button',{name:'新建目录'}).click();
+  await submit(page,'RefreshMe','目录已创建');
+  const refresh = page.getByRole('menuitem',{name:'刷新页面'});
+  const second = await hold();
+  await refresh.click();
+  await second.seen;
+  await expect(refresh).toHaveAttribute('aria-busy','true');
+  await expect(table).toHaveAttribute('inert','');
+  await expect(table).toContainText('RefreshMe');
+  await expect(skeleton).toHaveCount(0);
+  second.release();
+  await expect(table).toHaveAttribute('aria-busy','false');
+  await page.route(children,route=>route.abort(),{times:1});
+  await refresh.click();
+  await drive(page).getByRole('button',{name:'重试'}).click();
+  await expect(row(page,'RefreshMe')).toBeVisible();
+  const sorted = page.waitForRequest(r=>children.test(r.url()) && new URL(r.url()).searchParams.get('sort_by')==='size');
+  const header = table.locator('.el-table__header-wrapper th');
+  // Click the label, avoiding the descending caret near the centre with CJK fonts.
+  await header.filter({hasText:'大小'}).click({position:{x:20,y:16}});
+  expect(new URL((await sorted).url()).searchParams.get('sort_order')).toBe('asc');
+  await expect(header.filter({hasText:'大小'})).toHaveClass(/ascending/u);
+  await row(page,'RefreshMe').getByRole('button',{name:'打开目录'}).click();
+  await expect(table).toContainText('没有可显示');
+  await expect(header.filter({hasText:'名称'})).toHaveClass(/ascending/u);
 });

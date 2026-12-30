@@ -1,3 +1,4 @@
+import {overview, quotaDefaults, quotaDefaultsTag, runtime} from './overview.ts';
 import {concurrency, rates, type Direction, type Rates} from './policies.ts';
 import {ApiClient} from '../api/client.ts';
 import {etag, id, invalid, keys} from '../api/decode.ts';
@@ -7,7 +8,7 @@ import {empty, user, validatePassword} from '../auth/protocol.ts';
 import type {CurrentUser} from '../auth/protocol.ts';
 import {DriveApi} from '../drive/api.ts';
 import {boundedPage} from '../drive/protocol.ts';
-import {adminUser, createdInvite, hiddenInvite, inputQuantity, invitePage, managedQuota, revealedInvite, storage} from './protocol.ts';
+import {adminUser, createdInvite, inputQuantity, invitePage, managedQuota, revealedInvite, storage} from './protocol.ts';
 import type {AdminUser, ManagedQuota, QuotaTarget, Storage} from './protocol.ts';
 
 import {postBatch, plainSuccess} from '../api/batch.ts';
@@ -20,8 +21,8 @@ function userTargets(profiles: readonly AdminUser[]) {
     }));
 }
 
-const hideInviteRejections = new Set([
-    'INVITE_STILL_VALID', 'NOT_FOUND', 'UNAUTHENTICATED', 'FORBIDDEN',
+const deleteInviteRejections = new Set([
+    'NOT_FOUND', 'UNAUTHENTICATED', 'FORBIDDEN',
     'STORAGE_FULL', 'TEMPORARILY_UNAVAILABLE', 'INTEGRITY_ERROR', 'INTERNAL_ERROR'
 ]);
 
@@ -178,23 +179,46 @@ export class AdminApi {
         });
     }
 
-    hideInvite(inviteId: string) {
+    deleteInvite(inviteId: string) {
         return this.client.request(`/api/v1/admin/invites/${id(inviteId)}/history`, {
-            method: 'PUT', status: 200, body: {hidden: true},
-            decode: value => hiddenInvite(value, inviteId)
+            method: 'DELETE', status: 204, decode: empty
         });
     }
 
-    hideInvites(ids: readonly string[]) {
-        return postBatch(this.client, '/api/v1/admin/invites/batch/hide', 'invite_id',
-            ids.map(invite_id => ({invite_id})), plainSuccess, {}, hideInviteRejections);
+    deleteInvites(ids: readonly string[]) {
+        return postBatch(this.client, '/api/v1/admin/invites/batch/delete', 'invite_id',
+            ids.map(invite_id => ({invite_id})), plainSuccess, {}, deleteInviteRejections);
     }
 
     revoke(inviteId: string) {
-        return this.client.request(`/api/v1/admin/invites/${id(inviteId)}`, {
-            method: 'DELETE',
+        return this.client.request(`/api/v1/admin/invites/${id(inviteId)}/revoke`, {
+            method: 'POST',
             status: 204,
             decode: empty
+        });
+    }
+
+    overview(signal: AbortSignal) {
+        return this.client.request('/api/v1/admin/overview', {
+            status: 200, signal, decode: v => overview(v, this.identity.instance_id)
+        });
+    }
+
+    runtime(signal: AbortSignal) {
+        return this.client.request('/api/v1/admin/runtime', {status: 200, signal, decode: runtime});
+    }
+
+    quotaDefaults(signal: AbortSignal, change?: {etag: string; limits: ReturnType<typeof quotaDefaults>}) {
+        const instance = this.identity.instance_id;
+        const body = change && quotaDefaults(change.limits);
+        return this.client.request('/api/v1/admin/quota-defaults', {
+            status: 200, signal,
+            ...(change && body ? {method: 'PUT' as const, etag: quotaDefaultsTag(change.etag, instance), body} : {}),
+            decode: (v, h) => {
+                const limits = quotaDefaults(v);
+                if (body && JSON.stringify(limits) !== JSON.stringify(body)) invalid();
+                return {limits, etag: quotaDefaultsTag(h.get('etag'), instance)};
+            }
         });
     }
 
@@ -207,8 +231,10 @@ export class AdminApi {
 
     setStorage(before: Storage, bytes: string) {
         const budget = inputQuantity(bytes);
+        if (before.instance_id !== this.identity.instance_id) invalid();
+        const tag = etag(before.etag, 'storage', [this.identity.instance_id]);
         return this.client.request('/api/v1/admin/storage', {
-            method: 'PUT', status: 200, etag: before.etag, body: {content_budget_bytes: budget}, decode: (v, h) => {
+            method: 'PUT', status: 200, etag: tag, body: {content_budget_bytes: budget}, decode: (v, h) => {
                 const result = storage(v, h, this.identity.instance_id);
                 if (result.content_budget_bytes !== budget) invalid();
                 return result;

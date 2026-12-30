@@ -41,6 +41,12 @@ export class FileDigests {
         return result;
     }
 
+    // Only an explicitly rejected registration can transfer its verified digest to a fresh key.
+    rebind(file: File, previous: string, next: string) {
+        const entry = this.#entries.get(file);
+        if (entry?.key === previous && entry.signal === null) entry.key = next;
+    }
+
     forget(file: File, result?: Promise<string>) {
         if (!result || this.#entries.get(file)?.result === result) this.#entries.delete(file);
     }

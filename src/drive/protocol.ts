@@ -54,7 +54,7 @@ export interface Trash {
     logical_bytes: string
 }
 
-function name(value: unknown): string {
+export function name(value: unknown): string {
     const result = text(value, 255, 1);
     if (result === '.' || result === '..' || /[\/\\\p{Cc}]/u.test(result)) invalid();
     return result;

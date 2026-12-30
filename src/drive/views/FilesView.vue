@@ -1,11 +1,14 @@
 <script setup lang="ts">
+import Placeholder from '../../components/skeleton/Placeholder.vue';
 import UploadDialog from '../../components/upload/UploadDialog.vue';
 import type {TransferStore} from '../../transfer/store.ts';
 import {ElButton} from 'element-plus';
 import DirectoryBreadcrumb from '../../components/drive/DirectoryBreadcrumb.vue';
 import DriveOperationDialog from '../../components/drive/DriveOperationDialog.vue';
 import DataTable from '../../components/DataTable.vue';
-import {computed, watch} from 'vue';
+import CreateDialog from '../../share/components/CreateDialog.vue';
+import {ShareApi} from '../../share/api.ts';
+import {computed, shallowRef, watch} from 'vue';
 import {publicationRefresh} from '../publication.ts';
 import {downloadFile, requestDownload} from '../download.ts';
 import {cursorPagination, dateText, type TableOptions, type RowAction} from '../../components/table.ts';
@@ -15,8 +18,15 @@ import {canEdit, type Node} from '../protocol.ts';
 import type {DrivePageContext} from '../page.ts';
 
 const {context, transfers, blocked} = defineProps<{ context: DrivePageContext; transfers: TransferStore; blocked: boolean }>();
-const {s, space, busy, operation, uploadTarget, confirm, upload, showOperation, afterCopy} = context;
+const {s, space, busy, loading, error, operation, uploadTarget, confirm, upload, showOperation, afterCopy} = context;
 const store = s.value;
+const sharing = shallowRef<Node>();
+const shareApi = new ShareApi(store.api.client);
+watch([() => blocked, () => s.value.route], () => { sharing.value = undefined; });
+
+function canShare(node: Node) {
+    return space.value?.kind === 'private' && node.space_id === space.value.id && canEdit(node, space.value, store.api.user);
+}
 
 watch([() => transfers, () => blocked, () => s.value.viewVersion],
     ([source, gated], _, cleanup) => {
@@ -77,6 +87,7 @@ function nodeActions(node: Node): RowAction[] {
             void s.value.go({kind: 'directory', space: node.space_id, node: node.id});
         }
     }] : [{label: '下载', run: () => downloadFile(node.id)}];
+    if (canShare(node)) actions.push({label: '分享', run: () => { sharing.value = node; }});
     if (node.parent_id) actions.push({label: copyLabel(node), run: () => copy(node)});
     if (s.value.route.kind === 'search' && node.parent_id)
         actions.push({
@@ -172,15 +183,20 @@ function mkdir() {
 
 <template>
   <div class="drive" :aria-busy="busy">
-    <p v-if="busy">{{ s.writing ? '正在处理，请勿重复提交。' : '正在读取…' }}</p>
-    <template v-else-if="!s.error && (s.route.kind==='directory' || s.route.kind==='search')">
-      <fieldset v-if="s.directory" class="directory-actions">
+    <ElButton v-if="error" @click="context.refresh">重试</ElButton>
+    <template v-else>
+      <fieldset v-if="!s.directory && loading && s.route.kind!=='search'" class="directory-actions">
+        <legend>当前目录</legend>
+        <Placeholder :lines="2"/>
+      </fieldset>
+      <fieldset v-else-if="s.directory" class="directory-actions" :inert="busy">
         <legend>当前目录</legend>
         <DirectoryBreadcrumb :path="[...s.ancestors, s.directory]" :space-kind="space?.kind"
                              aria-label="目录路径"
                              @open="s.go({kind:'directory', space:$event.space_id, node:$event.id})"/>
         <div class="directory-buttons">
           <ElButton @click="upload(s.directory)">上传到当前目录</ElButton>
+          <ElButton v-if="canShare(s.directory)" @click="sharing=s.directory">分享</ElButton>
           <ElButton v-if="s.directory.parent_id" @click="copy(s.directory)">复制当前目录</ElButton>
           <template v-if="space&&canEdit(s.directory,space,s.api.user)">
             <ElButton @click="edit(s.directory)">重命名当前目录</ElButton>
@@ -190,9 +206,10 @@ function mkdir() {
           <ElButton @click="mkdir()">新建目录</ElButton>
         </div>
       </fieldset>
-      <p v-else>搜索结果：{{ s.route.kind === 'search' ? s.route.query : '' }}</p>
-      <DataTable :options="fileOptions"/>
+      <p v-else-if="s.route.kind==='search'">搜索结果：{{ s.route.query }}</p>
+      <DataTable :options="fileOptions" :loading="loading" :refreshing="busy"/>
     </template>
+    <CreateDialog v-if="sharing" :api="shareApi" :node="sharing" @close="sharing=undefined"/>
     <UploadDialog v-if="uploadTarget" :drive="s.api" :store="transfers" :fixed="uploadTarget"
                   @close="uploadTarget=null"/>
     <DriveOperationDialog v-if="operation" :operation="operation" :drive="s.api" @close="operation=null"/>

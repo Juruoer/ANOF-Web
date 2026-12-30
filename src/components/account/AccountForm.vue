@@ -15,7 +15,7 @@ onBeforeUnmount(() => {
     <slot name="description"/>
     <form ref="form" method="post" novalidate @submit.prevent="emit('submit')">
       <slot/>
-      <ElButton type="primary" native-type="submit" :disabled="busy">{{ submitLabel }}</ElButton>
+      <ElButton type="primary" native-type="submit" :loading="busy" :disabled="busy">{{ submitLabel }}</ElButton>
     </form>
     <slot name="footer"/>
   </div>

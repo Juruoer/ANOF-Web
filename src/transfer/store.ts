@@ -1,3 +1,5 @@
+import {batchNotice, type BatchResult} from '../api/batchNotice.ts';
+import type {UploadOutcome} from './upload-notices.ts';
 import {ApiError, describeFailure, RECONCILE} from '../api/errors.ts';
 import {currentUser} from '../auth/protocol.ts';
 import {validateName} from '../drive/protocol.ts';
@@ -27,6 +29,7 @@ export interface Job {
     chunks: UploadChunks;
     record?: RecordValue;
     paused?: boolean;
+    digestKey?: string;
     progress: Progress;
     file: File;
     space_id: string;
@@ -102,11 +105,11 @@ export class TransferStore {
         });
     }
 
-    #release(key: string): void {
+    #release(key: string, keepDigest = false): void {
         this.#owners.get(key)?.();
         this.#owners.delete(key);
         const file = this.#files.get(key);
-        if (file) this.#digests.forget(file);
+        if (file && !keepDigest) this.#digests.forget(file);
         this.#files.delete(key);
     }
 
@@ -154,16 +157,16 @@ export class TransferStore {
     current: Upload | null = null;
     #controller = new AbortController();
     #dead = false;
-    #outcomes = new Set<(name: string, kind: 'success' | 'error' | 'warning') => void>();
+    #outcomes = new Set<(name: string, kind: UploadOutcome) => void>();
 
-    onOutcome(fn: (name: string, kind: 'success' | 'error' | 'warning') => void): () => void {
+    onOutcome(fn: (name: string, kind: UploadOutcome) => void): () => void {
         this.#outcomes.add(fn);
         return () => {
             this.#outcomes.delete(fn);
         };
     }
 
-    #outcome(name: string, kind: 'success' | 'error' | 'warning'): void {
+    #outcome(name: string, kind: UploadOutcome): void {
         if (!this.#dead)
             for (const fn of this.#outcomes)
                 fn(name, kind);
@@ -218,6 +221,7 @@ export class TransferStore {
                     return;
                 }
                 if (!this.#dead) {
+                    if (data === 'history-deleted') this.#wakeRecordQueue();
                     this.revision++;
                     this.#emit();
                 }
@@ -331,7 +335,7 @@ export class TransferStore {
     pauseJob(job: Job): void {
         job.chunks.interrupt();
         job.paused = true;
-        job.progress.state = '已暂停';
+        if (job.progress.state !== '名称冲突') job.progress.state = '已暂停';
         // Aborting fetch does not release the server's PATCH slot. Keep the
         // worker until its in-flight chunk is confirmed and saved.
         const worker = this.#running.get(job);
@@ -363,6 +367,7 @@ export class TransferStore {
     }
 
     async continueJob(job: Job, signal = this.#lifetime.signal): Promise<void> {
+        if (job.progress.state === '名称冲突') throw Error('请先修改上传目标。');
         if (!job.record) {
             if (job.progress.client_upload_id)
                 throw Error('尚未确认服务器接纳，请核对本地记录。');
@@ -414,7 +419,7 @@ export class TransferStore {
                 this.pauseJob(owned);
                 await this.#running.get(owned)?.done;
             }
-            await this.hideServer(item.upload_id, true);
+            await this.deleteHistory(item.upload_id, true);
             this.queue = this.queue.filter(j => j.progress !== item);
             this.#files.delete(item.client_upload_id!);
             item.terminal = true;
@@ -427,10 +432,7 @@ export class TransferStore {
         }
     }
 
-    async batchPage(items: Progress[], action: 'start' | 'pause' | 'cancel'): Promise<{
-        name: string;
-        message: string;
-    }[]> {
+    async batchPage(items: Progress[], action: 'start' | 'pause' | 'cancel'): Promise<string> {
         if (items.length > 100)
             throw Error('批量操作最多 100 项。');
         // Preserve the queue order even if history is sorted by a different field.
@@ -439,10 +441,7 @@ export class TransferStore {
             items = [...items].sort((a, b) => (order.get(a) ?? Infinity) - (order.get(b) ?? Infinity));
         }
         this.#batch = true;
-        const results: {
-            name: string;
-            message: string;
-        }[] = [];
+        const results: BatchResult[] = [];
         try {
             if (action !== 'start') {
                 for (const item of items) {
@@ -457,18 +456,18 @@ export class TransferStore {
                     break;
                 const job = this.queue.find(j => j.progress === item);
                 try {
-                    if (action === 'pause') {
-                        if (!job)
-                            throw Error('跳过：任务不在当前页面管理。');
-                    } else if (action === 'start') {
-                        if (!job?.paused)
-                            throw Error('跳过：任务不是当前页已暂停任务。');
-                        await this.continueJob(job);
-                    } else
-                        await this.cancelItem(item);
-                    results.push({name: item.name, message: '操作已确认。'});
+                    if (action !== 'cancel' && (!job || (action === 'start' && !job.paused))) {
+                        results.push({name: item.name, outcome: 'SKIPPED', reason: '任务状态已变化。'});
+                        continue;
+                    }
+                    if (action === 'start' && job) await this.continueJob(job);
+                    if (action === 'cancel') await this.cancelItem(item);
+                    results.push({outcome: 'SUCCEEDED'});
                 } catch (e) {
-                    results.push({name: item.name, message: e instanceof Error ? e.message : describeFailure(e)});
+                    results.push({
+                        name: item.name, outcome: e instanceof ApiError && e.kind === 'unknown' ? 'UNKNOWN' : 'FAILED',
+                        reason: e instanceof Error && !(e instanceof ApiError) ? e.message : describeFailure(e)
+                    });
                 }
             }
         } finally {
@@ -476,7 +475,23 @@ export class TransferStore {
             this.#emit();
             void this.start();
         }
-        return results;
+        return batchNotice({start: '继续上传', pause: '暂停上传', cancel: '取消上传'}[action], results);
+    }
+
+    async changeTarget(job: Job, target: {space_id: string; id: string}, name: string) {
+        if (this.#dead || !this.queue.includes(job) || job.progress.state !== '名称冲突')
+            throw Error('任务状态已改变，请核对上传列表。');
+        name = validateName(name);
+        if (job.record) return this.retarget(job.record, target, name);
+        if (!job.digestKey || job.progress.client_upload_id) throw Error('尚未确认登记结果。');
+        job.parent_id = target.id;
+        job.space_id = target.space_id;
+        job.name = job.progress.name = name;
+        job.progress.state = '待登记';
+        job.paused = false;
+        this.#scheduling = true;
+        this.#emit();
+        void this.start();
     }
 
     removePending(job: Job): void {
@@ -485,7 +500,8 @@ export class TransferStore {
         if (this.#preparing?.job === job) this.#preparing.controller.abort();
         this.queue = this.queue.filter(j => j !== job);
         this.progress = this.progress.filter(p => p !== job.progress);
-        if (!this.queue.some(j => !j.record)) this.#unblock();
+        this.discardSelection(job.file);
+        if (!this.queue.some(j => !j.record && !j.paused)) this.#unblock();
         this.#emit();
     }
 
@@ -503,52 +519,58 @@ export class TransferStore {
         await this.continueRetained(r);
     }
 
-    async hideServer(uploadId: string, cancelFirst = false): Promise<void> {
+    async deleteHistory(uploadId: string, cancelFirst = false): Promise<void> {
         await this.#control(async (signal) => {
             let u = await this.api.get(uploadId, signal);
             await this.lock({...this.api.binding, client_upload_id: u.client_upload_id}, async () => {
                 if (cancelFirst && (await this.foreignOwners([u.client_upload_id])).has(u.client_upload_id))
                     throw Error('无法操作，上传项目位于其他页面。');
-                if (cancelFirst && u.state !== 'CANCELLED') {
-                    if (terminal(u.state)) {
-                        const r = (await this.records.list(this.api.binding)).find(r => r.client_upload_id === u.client_upload_id);
-                        if (r)
-                            await this.#save(r, u);
-                        throw Error(`任务已结束（${u.state}），未执行取消和隐藏。`);
-                    }
+                const record = (await this.records.list(this.api.binding)).find(r => r.client_upload_id === u.client_upload_id);
+                if (record) bindUpload(u, record);
+                if (cancelFirst && !terminal(u.state)) {
                     try {
                         await this.api.cancel(uploadId, signal);
                     } catch (error) {
-                        u = await this.api.get(uploadId, signal);
-                        if (u.state !== 'CANCELLED')
-                            throw error;
+                        if (!(error instanceof ApiError) || (error.kind !== 'unknown' && error.status !== 409)) throw error;
                     }
+                    // Cancellation and publication may race. Only CANCELLED authorizes deletion.
                     u = await this.api.get(uploadId, signal);
-                    if (u.state !== 'CANCELLED')
-                        throw Error('取消未确认，保留历史记录。');
+                    if (record) bindUpload(u, record);
                 }
-                if (!terminal(u.state))
-                    throw Error('只有已结束的任务可以隐藏。');
-                const record = (await this.records.list(this.api.binding)).find(r => r.client_upload_id === u.client_upload_id);
-                if (record)
-                    await this.#save(record, u);
+                if (!terminal(u.state)) throw Error('任务尚未结束，保留历史记录。');
+                if (record) await this.#save(record, u);
                 const item = this.progress.find(p => p.upload_id === u.id);
                 if (item) {
                     item.terminal = true;
                     item.state = u.state === 'CANCELLED' ? '已取消' : u.state === 'COMPLETED' ? '上传完成' : '上传失败';
                 }
                 this.queue = this.queue.filter(j => j.progress !== item);
+                if (cancelFirst && u.state !== 'CANCELLED')
+                    throw Error(`任务已结束（${u.state}），取消未确认，保留历史记录。`);
                 try {
-                    await this.api.hide(uploadId, signal);
+                    await this.api.deleteHistory(uploadId, signal);
                 } catch (error) {
-                    const checked = await this.api.get(uploadId, signal);
-                    if (!checked.history_hidden_at)
-                        throw error;
+                    if (error instanceof ApiError && (error.kind === 'unknown' || error.status === 409)) {
+                        // A missing record does not prove which request removed it.
+                        await this.api.get(uploadId, signal).catch(() => undefined);
+                    }
+                    throw error;
                 }
-                this.notice = cancelFirst ? '上传任务已取消' : '历史记录已隐藏。';
-                this.#notify();
+                signal.throwIfAborted();
+                if (!this.#batch) this.notice = cancelFirst ? '上传任务已取消' : '上传记录已删除。';
+                this.#channel?.postMessage('history-deleted');
             });
+            // Resuming admission already reads capacity before the next registration.
+            if (this.#blocked.endsWith('_RECORDS')) this.#wakeRecordQueue();
+            else void this.api.capacity(signal).catch(() => undefined);
         });
+    }
+
+    #wakeRecordQueue(): void {
+        if (!this.#blocked.endsWith('_RECORDS')) return;
+        this.#unblock();
+        this.#delay = 0;
+        void this.start();
     }
 
     isActive(item: Progress): boolean {
@@ -575,7 +597,7 @@ export class TransferStore {
         for (const job of this.queue) {
             if (!job.record) continue;
             job.paused = true;
-            job.progress.state = '已暂停';
+            if (job.progress.state !== '名称冲突') job.progress.state = '已暂停';
         }
         this.#controller.abort();
         this.notice = '';
@@ -660,6 +682,16 @@ export class TransferStore {
             if (p) {
                 p.upload_id = u.id;
                 p.confirmed = u.offset;
+                p.name = u.name;
+                if (u.state === 'READY' && u.last_error === 'NAME_CONFLICT') {
+                    if (p.state !== '名称冲突') this.#outcome(u.name, 'conflict');
+                    p.state = '名称冲突';
+                    if (job) {
+                        job.paused = true;
+                        job.parent_id = u.parent_id;
+                        job.name = u.name;
+                    }
+                }
                 p.terminal = terminal(u.state);
                 if (p.terminal)
                     p.state = u.state === 'COMPLETED' ? '上传完成' : u.state === 'CANCELLED' ? '已取消' : '上传失败';
@@ -742,7 +774,7 @@ export class TransferStore {
     #showPending(): void {
         const visible = new Set(this.progress);
         for (const job of this.queue) {
-            if (job.record || job.progress.client_upload_id) continue;
+            if (job.record || job.progress.client_upload_id || job.paused) continue;
             job.progress.state = '待登记';
             if (!visible.has(job.progress)) this.progress.push(job.progress);
         }
@@ -759,12 +791,12 @@ export class TransferStore {
     }
 
     get capacityNotice(): string {
-        if (this.#blocked.endsWith('_RECORDS')) return '上传记录已满，请等待历史清理或联系管理员。';
+        if (this.#blocked.endsWith('_RECORDS')) return '上传记录已满，请删除已结束的上传记录或联系管理员。';
         return this.#blocked === 'LOCAL' ? new RecordsFull().message : '';
     }
 
     #defer(reason: string): void {
-        if (this.#dead || !this.#scheduling || !this.queue.some(j => !j.record)) return;
+        if (this.#dead || !this.#scheduling || !this.queue.some(j => !j.record && !j.paused)) return;
         this.#blocked = reason;
         this.#showPending();
         const records = reason.endsWith('_RECORDS');
@@ -912,7 +944,7 @@ export class TransferStore {
                 }
             });
         } catch (e) {
-            if (signal.aborted) return;
+            if (signal.aborted || job.progress.state === '名称冲突') return;
             this.notice = e instanceof Error && !(e instanceof ApiError) ? e.message : describeFailure(e);
             if (!job.progress.terminal) this.#outcome(job.name, 'warning');
         }
@@ -921,8 +953,13 @@ export class TransferStore {
     async #register(job: Job, signal: AbortSignal): Promise<void> {
         const key = {...this.api.binding, client_upload_id: crypto.randomUUID()};
         let attempted = false;
+        let rejected: ApiError | undefined;
         try {
             await this.lock(key, async () => {
+                if (job.digestKey) {
+                    this.#digests.rebind(job.file, job.digestKey, key.client_upload_id);
+                    delete job.digestKey;
+                }
                 const sha256 = await this.#digests.read(key.client_upload_id, job.file, this.hash, signal, n => { job.progress.hashed = n; });
                 signal.throwIfAborted();
                 if (!this.queue.includes(job)) return;
@@ -946,15 +983,19 @@ export class TransferStore {
                     await this.records.remove(r);
                     throw e;
                 }
+                let accepted = false;
                 try {
                     attempted = true;
                     const u = await this.api.create(r, signal);
+                    accepted = true;
                     job.record = await this.#save(r, u);
                     job.progress.upload_id = u.id;
                     job.progress.state = '等待上传';
                 } catch (e) {
-                    if (e instanceof ApiError && e.kind === 'rejected') {
+                    // A failed local save after acceptance cannot authorize a new registration.
+                    if (!accepted && e instanceof ApiError && e.kind === 'rejected' && e.code !== 'UPLOAD_KEY_CONFLICT') {
                         await this.records.remove(r);
+                        rejected = e;
                     } else {
                         await this.#reconcileFailure(r, signal);
                         if (job.record?.upload_id) job.progress.upload_id = job.record.upload_id;
@@ -965,11 +1006,23 @@ export class TransferStore {
             this.#delay = 0;
         } catch (e) {
             if (!job.record) {
-                this.#release(key.client_upload_id);
+                const conflict = rejected?.status === 409 && rejected.code === 'NAME_CONFLICT';
+                const limited = rejected?.status === 429 && rejected.code === 'UPLOAD_LIMIT_REACHED';
+                const full = !attempted && e instanceof RecordsFull;
+                this.#release(key.client_upload_id, conflict || limited || full);
                 delete job.progress.client_upload_id;
-                if (e instanceof RecordsFull || (e instanceof ApiError && e.kind === 'rejected' &&
-                    e.status === 429 && e.code === 'UPLOAD_LIMIT_REACHED')) {
-                    this.#defer(e instanceof RecordsFull ? 'LOCAL' : e.reason || 'INSTANCE_ACTIVE');
+                if (conflict && !this.#dead && this.queue.includes(job)) {
+                    job.digestKey = key.client_upload_id;
+                    job.progress.state = '名称冲突';
+                    this.#outcome(job.name, 'conflict');
+                    job.paused = true;
+                    if (!this.progress.includes(job.progress)) this.progress = [...this.progress, job.progress];
+                    this.#emit();
+                    return;
+                }
+                if (full || limited) {
+                    job.digestKey = key.client_upload_id;
+                    this.#defer(full ? 'LOCAL' : rejected?.reason || 'INSTANCE_ACTIVE');
                     return;
                 }
                 if (signal.aborted && job.progress.state === '待登记' && !this.#scheduling && !this.#dead && !attempted) return;
@@ -978,8 +1031,7 @@ export class TransferStore {
                 this.#emit();
             } else if (!job.progress.terminal) this.pauseJob(job);
             if (signal.aborted) return;
-            const rejected = e instanceof ApiError && e.kind === 'rejected';
-            const reason = rejected && e.code === 'STORAGE_BUDGET_EXCEEDED'
+            const reason = rejected?.code === 'STORAGE_BUDGET_EXCEEDED'
                 ? '实例存储预算不足。待清理的文件和上传预留也占用预算，请联系管理员核对。'
                 : e instanceof Error && !(e instanceof ApiError) ? e.message : describeFailure(e);
             this.#outcome(`${job.name}（${reason}）`, rejected ? 'error' : 'warning');
@@ -1162,7 +1214,7 @@ export class TransferStore {
             r = await this.#save(r, u);
         }
         this.#reflect(u);
-        if (u.state === 'READY' && u.last_error)
+        if (u.state === 'READY' && u.last_error && u.last_error !== 'NAME_CONFLICT')
             this.#outcome(u.name, 'error');
         this.phase = u.state === 'COMPLETED' ? (u.result_deleted_at ? '历史结果已删除，不会重新上传' : '上传已确认') : u.state === 'READY' && u.last_error !== null ? '等待用户选择目标并明确再次完成' : terminal(u.state) ? `上传已终止：${u.state}` : '仍待服务器处理，请稍后明确检查';
         this.#emit();
@@ -1219,7 +1271,7 @@ export class TransferStore {
             if (target.space_id !== r.space_id)
                 throw Error('完成目标必须位于原空间。');
             const u = await this.#read(r, signal);
-            if (!['OPEN', 'READY'].includes(u.state) || u.offset !== u.length)
+            if (u.state !== 'READY' || !u.last_error || u.offset !== u.length)
                 throw Error('当前状态不可更改完成目标。');
             validateName(name);
             await this.#save({...r, state: 'UNCERTAIN'});

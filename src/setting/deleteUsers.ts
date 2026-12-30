@@ -1,3 +1,5 @@
+import {stopReasons} from '../api/batch.ts';
+import {batchNotice, type BatchResult} from '../api/batchNotice.ts';
 import {ApiError, describeFailure} from '../api/errors.ts';
 import {deletionFailure} from '../auth/deletion.ts';
 import type {AdminApi} from './api.ts';
@@ -14,13 +16,15 @@ async function checkTask(api: AdminApi, target: string, signal: AbortSignal) {
 }
 
 export async function submitUserDeletions(api: AdminApi, targets: AdminUser[], bulk: boolean, password: string, signal: AbortSignal) {
-    async function reconcile(rows: AdminUser[], message: string) {
-        const lines: string[] = [];
-        for (const {user} of rows) {
-            signal.throwIfAborted();
-            lines.push(`${user.login}：${message}，${await checkTask(api, user.id, signal)}`);
-        }
-        return lines.join('\n');
+    const results: BatchResult[] = [];
+    async function reconcile({user}: AdminUser, unknown: boolean) {
+        signal.throwIfAborted();
+        const task = await checkTask(api, user.id, signal);
+        signal.throwIfAborted();
+        results.push({
+            name: user.login, outcome: unknown ? 'UNKNOWN' : 'REJECTED',
+            reason: (unknown ? '提交结果未知，' : '资料版本已变化，') + task
+        });
     }
 
     try {
@@ -30,22 +34,22 @@ export async function submitUserDeletions(api: AdminApi, targets: AdminUser[], b
             return `${target.user.login}：注销申请已受理。`;
         }
         const items = await api.deleteUsers(targets, password);
-        const lines: string[] = [];
         for (const [index, item] of items.entries()) {
             const target = targets[index]!;
+            const name = target.user.login;
             if (item.outcome === 'UNKNOWN' || (item.outcome === 'REJECTED' && item.code === 'PRECONDITION_FAILED')) {
-                lines.push(await reconcile([target], item.outcome === 'UNKNOWN' ? '提交结果未知' : '资料版本已变化'));
-            } else {
-                let message = '注销申请已受理';
-                if (item.outcome === 'NOT_EXECUTED') message = `未执行（${item.code}）`;
-                if (item.outcome === 'REJECTED') message = describeFailure(new ApiError('rejected', 0, item.code));
-                lines.push(`${target.user.login}：${message}`);
-            }
+                await reconcile(target, item.outcome === 'UNKNOWN');
+            } else if (item.outcome === 'REJECTED') {
+                results.push({name, outcome: item.outcome, reason: describeFailure(new ApiError('rejected', 0, item.code))});
+            } else if (item.outcome === 'NOT_EXECUTED') {
+                results.push({name, outcome: item.outcome, reason: stopReasons[item.code] ?? '未执行'});
+            } else results.push({outcome: 'SUCCEEDED'});
         }
-        return lines.join('\n');
     } catch (error) {
-        if (error instanceof ApiError && (error.kind === 'unknown' || error.status === 412))
-            return reconcile(targets, error.kind === 'unknown' ? '提交结果未知' : '资料版本已变化');
-        return deletionFailure(error);
+        signal.throwIfAborted();
+        if (!(error instanceof ApiError) || (error.kind !== 'unknown' && error.status !== 412))
+            return deletionFailure(error);
+        for (const target of targets) await reconcile(target, error.kind === 'unknown');
     }
+    return batchNotice('注销用户', results, '已受理');
 }

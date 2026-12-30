@@ -24,7 +24,9 @@ export const test = base.extend({
       '--openssl', executable('ANOF_TEST_OPENSSL'), '--dist', resolve('dist'), '--admission-limit', admissionLimit, '--upload-rate', String(uploadRate)], { stdio: ['pipe', 'pipe', 'pipe'] });
     let diagnostic = '';
     child.stderr.on('data', chunk => { diagnostic = (diagnostic + chunk).slice(-4096); });
-    const ended = new Promise(resolve => child.on('exit', code => resolve(code)));
+    // Wait for stderr to drain before classifying a failed fixture.
+    const ended = new Promise(resolve => child.once('close', resolve));
+    let ready = false;
     const contexts = [];
     const secrets = [];
     const secretReads = [];
@@ -33,14 +35,24 @@ export const test = base.extend({
       const info = await new Promise((resolve, reject) => {
         const timer = setTimeout(() => reject(Error('Fixture readiness deadline')), 30_000);
         let output = '';
-        child.once('exit', () => { clearTimeout(timer); reject(Error(`Fixture startup: ${diagnostic}`)); });
+        child.once('close', () => { clearTimeout(timer); reject(Error(`Fixture startup: ${diagnostic}`)); });
         child.stdout.on('data', chunk => {
           output += chunk;
           if (output.length > 8192) { clearTimeout(timer); reject(Error('Fixture output limit')); }
           if (output.includes('\n')) { clearTimeout(timer); try { resolve(JSON.parse(output.trim())); } catch { reject(Error('Invalid fixture readiness')); } }
         });
       });
-      const site = { ...info, secrets, async context(trust = true) {
+      ready = true;
+      const restart = () => new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(Error('Fixture restart deadline')), 20000);
+        child.stdout.once('data', chunk => {
+          clearTimeout(timer);
+          if (chunk.toString().trim() === 'restarted') resolve();
+          else reject(Error('Unexpected fixture restart response'));
+        });
+        child.stdin.write(JSON.stringify({restart:true}) + '\n');
+      });
+      const site = { ...info, secrets, restart, async context(trust = true) {
         const directory = mkdtempSync(join(info.base, 'browser-'));
         const profile = join(directory, 'profile'); mkdirSync(profile);
         const browserHome = join(directory, 'home'); mkdirSync(browserHome);
@@ -83,7 +95,7 @@ export const test = base.extend({
       if (child.exitCode === null) child.stdin.end(JSON.stringify({ stop: true, secrets }) + '\n');
       const timer = setTimeout(() => child.kill('SIGTERM'), 25_000);
       const code = await ended; clearTimeout(timer);
-      if (code !== 0) throw Error(`Fixture shutdown failed: ${diagnostic}`);
+      if (ready && code !== 0) throw Error(`Fixture shutdown failed: ${diagnostic}`);
       if (closeFailed) throw Error('Browser context cleanup failed');
     }
   },
@@ -94,7 +106,9 @@ export function notice(page, text) {
   return page.locator('.anof-notification .el-notification__content').filter({hasText:text}).last();
 }
 export async function login(page, origin, name = 'administrator', password = adminPassword) {
-  let bootstrapStatus = null, loginStatus = null;
+  let bootstrapStatus = null, loginStatus = null, stage = 'authenticate', scriptErrors = 0;
+  const onError = () => { scriptErrors++; };
+  page.on('pageerror', onError);
   const observe = response => {
     if (response.url() === origin + '/api/v1/users/me') bootstrapStatus = response.status();
     if (response.url() === origin + '/api/v1/auth/sessions' && response.request().method() === 'POST') loginStatus = response.status();
@@ -108,11 +122,15 @@ export async function login(page, origin, name = 'administrator', password = adm
   await page.getByRole('button', { name: '登录', exact: true }).click();
   const headers = await (await request).allHeaders();
   expect(headers.origin === origin && headers['x-anof-request'] === '1').toBe(true);
-  try { await expect(page.getByRole('heading', { name: '个人空间' })).toBeVisible(); await page.getByRole('menuitem',{name:'个人中心',exact:true}).click(); await expect(page.getByRole('heading', { name: '账户资料' })).toBeVisible(); }
-  catch { throw Error('Login view was not confirmed'); }
+  stage = 'private-files';
+  await expect(page.getByRole('heading', { name: '个人空间' })).toBeVisible();
+  stage = 'account-menu';
+  await page.getByRole('menuitem',{name:'个人中心',exact:true}).click();
+  stage = 'profile';
+  await expect(page.getByRole('heading', { name: '账户资料' })).toBeVisible();
   } catch (error) {
     // 仅固定字段和 HTTP 状态，不输出表单、Cookie、URL 或服务端正文。
-    test.info().annotations.push({type:'safe-failure',description:`Login diagnostic: bootstrap=${bootstrapStatus}, login=${loginStatus}`});
+    test.info().annotations.push({type:'safe-failure',description:`Login diagnostic: bootstrap=${bootstrapStatus}, login=${loginStatus}, stage=${stage}, scriptErrors=${scriptErrors}`});
     throw error;
-  } finally { page.off('response', observe); }
+  } finally { page.off('response', observe); page.off('pageerror', onError); }
 }

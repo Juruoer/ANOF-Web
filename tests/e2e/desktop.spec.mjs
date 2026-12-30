@@ -71,7 +71,7 @@ test('desktop file selection, ancestor navigation, partial batch outcomes, capac
  page.on('request',r=>{if(r.url().endsWith('/nodes/batch/trash')&&r.method()==='POST')batches++;});
  await page.evaluate(id=>{window.batchFaultTarget=id;},beta.id);
  await all.check();await drive.getByRole('button',{name:'将所选项移入回收站'}).click();await drive.getByRole('button',{name:'确认批量移入回收站'}).click();
- const results=page.locator('.el-notification').last();await expect(results).toContainText('Alpha：操作已确认');await expect(results).toContainText('Beta：操作结果未知');expect(batches).toBe(1);expect(singleDeletes).toBe(0);
+ const results=page.locator('.el-notification').last();await expect(results).toContainText('移入回收站：成功 1 项，结果未知 1 项');await expect(results).toContainText('Beta：操作结果未知');expect(batches).toBe(1);expect(singleDeletes).toBe(0);
  await expect(rows).toHaveCount(1);await expect(drive.getByText('已选 0 项（仅当前页）',{exact:true})).toBeVisible();
  await page.getByRole('menuitem',{name:'个人中心',exact:true}).click();await page.getByRole('menuitem',{name:'容量使用',exact:true}).click();
  await expect(page.getByRole('article',{name:'个人空间',exact:true})).toBeVisible();await expect(page.getByText('上传预留',{exact:true}).first()).toBeVisible();
@@ -94,14 +94,14 @@ test('desktop long filenames support keyboard selection, explicit batch move and
  const moved=page.waitForResponse(r=>r.url().endsWith('/nodes/batch/move'));
  await drive.getByRole('button',{name:'移动到所选目录'}).click();
  expect((await (await moved).json()).items.map(i=>i.outcome)).toEqual(['SUCCEEDED']);
- await expect(page.locator('.el-notification').last()).toContainText('操作已确认');
+ await expect(page.locator('.el-notification').last()).toContainText('移动到所选目录：成功 1 项');
  const target=drive.locator('.el-table__body-wrapper tr').filter({has:page.getByText('Target',{exact:true})});await target.getByRole('button',{name:'打开目录'}).click();await expect(drive.getByText(name,{exact:true})).toBeVisible();
  await drive.getByRole('button',{name:'上传到当前目录',exact:true}).click();await expect(page.getByRole('dialog',{name:'上传文件',exact:true})).toContainText('上传位置：Target');
  await page.getByLabel('选择上传文件').setInputFiles({name:'queued.txt',mimeType:'text/plain',buffer:Buffer.from('small')});await page.getByRole('dialog',{name:'上传文件'}).getByRole('button',{name:'确认',exact:true}).click();await expect(page.locator('.upload-panel').getByText('queued.txt',{exact:true})).toBeVisible();
  await expect(page.locator('.drive')).toBeVisible();
 });
 
-test('same-page retained file resumes after unknown PATCH and terminal history hides without deleting content',async({page,site})=>{
+test('same-page retained file resumes after unknown PATCH and terminal history is deleted without deleting content',async({page,site})=>{
  await countFileDigests(page);
  await page.addInitScript(()=>{const original=fetch;let lost=false;window.fetch=async(...args)=>{const response=await original(...args);if(!lost&&args[1]?.method==='PATCH'){lost=true;await response.arrayBuffer();throw new TypeError('Controlled committed response loss');}return response;};});
  await login(page,site.origin);await page.getByRole('menuitem',{name:'文件管理',exact:true}).click();
@@ -112,7 +112,11 @@ test('same-page retained file resumes after unknown PATCH and terminal history h
  const history=await request(page,'/api/v1/uploads?limit=100');const upload=history.items[0];expect(upload.state).toBe('COMPLETED');
  await page.getByRole('menuitem',{name:'刷新页面'}).click();const row=page.locator('.transfers .el-table__body-wrapper tr').filter({hasText:'retained.txt'});
  await rowAction(page,row,'删除记录');await page.getByRole('button',{name:'确认删除记录'}).click();await expect(row).toHaveCount(0);
- const checked=await request(page,`/api/v1/uploads/${upload.id}`);expect(Boolean(checked.history_hidden_at)).toBe(true);expect((await request(page,`/api/v1/nodes/${upload.result_node_id}`)).name).toBe('retained.txt');
+ expect(await page.evaluate(async id=>(await fetch('/api/v1/uploads/'+id)).status,upload.id)).toBe(404);
+ expect((await request(page,'/api/v1/users/me/upload-capacity')).record_count).toBe('0');
+ expect((await request(page,'/api/v1/uploads?client_upload_id='+upload.client_upload_id)).items).toEqual([]);
+ expect((await request(page,`/api/v1/nodes/${upload.result_node_id}`)).name).toBe('retained.txt');
+ expect(await page.evaluate(async id=>(await fetch('/api/v1/nodes/'+id+'/content')).text(),upload.result_node_id)).toBe('retained-data');
 });
 
 test('historical restore recreates old ancestors after rename; path columns are display only',async({page,site})=>{

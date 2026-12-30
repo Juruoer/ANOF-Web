@@ -1,3 +1,4 @@
+import {formatBytes} from '../../src/components/quantity.ts';
 import {rowAction,closeDialogs} from './actions.mjs';
 import { test, expect, login, notice, adminPassword } from './fixture.mjs';
 async function request(page, path, method = 'GET', body, etag, expected = 200) {
@@ -104,7 +105,7 @@ test('profile and resource management distinguish inheritance from unlimited rat
   expect((await request(page,path+'/transfer-rates')).body.override).toEqual({upload_kib_s:0,download_kib_s:null});
   await page.locator('.sidebar').getByRole('menuitem',{name:'资源管理',exact:true}).click();
   await expect(page).toHaveURL(site.origin + '/#/admin/resources');
-  await expect(page.getByRole('heading',{name:'传输管理'})).toBeVisible();
+  await page.getByRole('tab',{name:'传输管理'}).click();
   const rate = label => admin(page).locator('dt').filter({hasText:label}).locator('xpath=following-sibling::dd[1]');
   await expect(rate('用户默认上传速率')).toHaveText('不限速');
   await expect(rate('用户默认下载速率')).toHaveText('不限速');
@@ -146,6 +147,7 @@ test('administrator manages private/public/contribution quotas and physical budg
   await expect(notice(page, '用户资源已更新')).toContainText('用户资源已更新');
   await page.locator('.sidebar').getByRole('menuitem', { name: '资源管理', exact: true }).click();
   await expect(page.getByRole('heading', {name:'资源管理', exact:true})).toBeVisible();
+  await page.getByRole('tab',{name:'空间管理'}).click();
   await ensureLimits(page,false);await admin(page).getByLabel('字节上限', { exact: true }).fill('2097152');
   await ensureLimits(page,false);await admin(page).getByLabel('节点上限', { exact: true }).fill('300');
   await admin(page).getByRole('button', { name: '确认', exact: true }).click();
@@ -154,10 +156,14 @@ test('administrator manages private/public/contribution quotas and physical budg
   const pub = spaces.find(s => s.kind === 'public'), own = spaces.find(s => s.kind === 'private');
   expect((await request(page, `/api/v1/admin/spaces/${pub.id}/contributions/${user.id}/quota`)).body.quota.limit.nodes).toBe('15');
   expect((await request(page, `/api/v1/admin/spaces/${pub.id}/quota`)).body.quota.limit.nodes).toBe('300');
-  // 只准备 16 字节预留来验证预算下界，不实现或验收上传 UI。
+  // The encrypted instance also reserves space for the storage envelope.
   await request(page, '/api/v1/uploads', 'POST', { client_upload_id: '70000000-0000-4000-8000-000000000004', space_id: own.id, parent_id: own.root_node_id, name: 'budget-fixture', length: '16' }, undefined, 201);
   await page.getByRole('menuitem', {name:'刷新页面', exact:true}).click();
-  await expect(admin(page).locator('dt').filter({ hasText: /^P \+ R$/u }).locator('xpath=following-sibling::dd[1]')).toHaveText('16 B');
+  const storage=(await request(page,'/api/v1/admin/storage')).body;
+  const committed=BigInt(storage.retained_bytes)+BigInt(storage.reserved_bytes);
+  if(process.env.ANOF_TEST_CONTENT==='encrypted') expect(committed).toBeGreaterThan(16n);
+  else expect(committed).toBe(16n);
+  await expect(admin(page).locator('dt').filter({ hasText: /^P \+ R$/u }).locator('xpath=following-sibling::dd[1]')).toHaveText(formatBytes(String(committed)));
   await ensureLimits(page,true);await admin(page).getByLabel('内容预算（字节）', { exact: true }).fill('0');
   await admin(page).getByRole('button', { name: '确认', exact: true }).click();
   await expect(notice(page, '低于当前已计费内容加预留')).toContainText('低于当前已计费内容加预留');
@@ -192,6 +198,7 @@ test('administrator 412 refresh requires a new decision; lost budget response is
   await page.reload();
   await page.locator('.sidebar').getByRole('menuitem', { name: '资源管理', exact: true }).click();
   await expect(page.getByRole('heading', {name:'资源管理', exact:true})).toBeVisible();
+  await page.getByRole('tab',{name:'空间管理'}).click();
   await ensureLimits(page,true);await admin(page).getByLabel('内容预算（字节）', { exact: true }).fill('20971520');
   await admin(page).getByRole('button', { name: '确认', exact: true }).click();
   await expect(notice(page, '操作结果未知')).toContainText('操作结果未知');
@@ -224,7 +231,8 @@ test('bounded invitation paging and late secret delivery after navigation', asyn
   await ensureInviteDialog(page);await admin(page).getByRole('dialog',{name:'创建邀请'}).getByRole('button', { name: '确认', exact: true }).click();
   site.secrets.push((await (await response).json()).token);
   await page.waitForFunction(() => typeof window.releaseInviteResponse === 'function');
-  await page.getByRole('menuitem', { name: '账户资料', exact: true }).click();
+  await expect(admin(page).getByRole('button',{name:'确认',exact:true})).toBeDisabled();
+  await page.evaluate(() => { location.hash = '#/account'; });
   await expect(page.getByRole('heading', { name: '账户资料', exact: true })).toBeVisible();
   await page.evaluate(() => window.releaseInviteResponse());
   await open(page); await page.locator('.sidebar').getByRole('menuitem', { name: '邀请管理', exact: true }).click();
@@ -448,7 +456,7 @@ test('revoked invitation can be reviewed until deleted and a lost deletion reply
     let lose = true;
     window.fetch = async (...args) => {
       const response = await original(...args);
-      if (lose && args[1]?.method === 'PUT' && args[0].endsWith('/history')) {
+      if (lose && args[1]?.method === 'DELETE' && args[0].endsWith('/history')) {
         lose = false;
         await response.arrayBuffer();
         throw new TypeError('Controlled deletion response loss');
@@ -461,7 +469,7 @@ test('revoked invitation can be reviewed until deleted and a lost deletion reply
   const {invite, token} = (await request(page, base, 'POST', {}, undefined, 201)).body;
   site.secrets.push(token);
   const path = base + '/' + invite.id;
-  await request(page, path, 'DELETE', undefined, undefined, 204);
+  await request(page, path + '/revoke', 'POST', undefined, undefined, 204);
   await open(page);
   await page.getByRole('menuitem', {name:'邀请管理', exact:true}).click();
   const row = admin(page).locator('.el-table__body-wrapper tr').first();
@@ -493,38 +501,192 @@ test('revoked invitation can be reviewed until deleted and a lost deletion reply
   await page.getByRole('button', {name:/重试删除结果未知/}).click();
   await expect(page.getByRole('dialog')).toContainText(invite.id);
   await confirm(page, '删除');
-  await expect(notice(page, '邀请记录已删除')).toBeVisible();
+  await expect(notice(page, '无法确认此前的删除结果')).toBeVisible();
+  await expect(page.getByRole('button', {name:/重试删除结果未知/})).toHaveCount(0);
   expect(deletes).toBe(2);
   await request(page, path + '/reveal', 'POST', {}, undefined, 404);
 });
 
-test('mixed invitation deletion keeps active records and refreshes after external deletion', async ({page, site}) => {
+test('mixed invitation deletion removes active and revoked records and reports a concurrent deletion', async ({page, site}) => {
   await login(page, site.origin);
   const base = '/api/v1/admin/invites';
-  const active = (await request(page, base, 'POST', {}, undefined, 201)).body;
-  const revoked = (await request(page, base, 'POST', {}, undefined, 201)).body;
-  site.secrets.push(active.token, revoked.token);
-  await request(page, base + '/' + revoked.invite.id, 'DELETE', undefined, undefined, 204);
+  const entries = [];
+  for (let i=0; i<3; i++) {
+    const entry = (await request(page,base,'POST',{},undefined,201)).body;
+    site.secrets.push(entry.token);
+    entries.push(base + '/' + entry.invite.id);
+  }
+  const [active, revoked, missing] = entries;
+  await request(page, revoked + '/revoke', 'POST', undefined, undefined, 204);
   await open(page);
   await page.getByRole('menuitem', {name:'邀请管理', exact:true}).click();
   await admin(page).locator('.el-table__header-wrapper').getByRole('checkbox').check();
-  await page.getByRole('button', {name:'删除所选'}).click();
-  const result = page.waitForResponse(r => r.url().endsWith('/invites/batch/hide'));
-  await confirm(page, '删除');
-  expect((await (await result).json()).items.map(i => i.outcome).sort()).toEqual(['REJECTED','SUCCEEDED']);
-  await expect(notice(page, '邀请仍有效')).toBeVisible();
-  const rows = admin(page).locator('.el-table__body-wrapper tr');
-  await expect(rows).toHaveCount(1);
-  await expect(rows.first()).toContainText('有效');
-  const path = base + '/' + active.invite.id;
-  // ANOF has one administrator. Use an independent session for the external change.
   const other = await (await site.context()).newPage();
   await login(other, site.origin);
-  await request(other, path, 'DELETE', undefined, undefined, 204);
-  await request(other, path + '/history', 'PUT', {hidden:true});
+  await request(other, missing + '/history', 'DELETE', undefined, undefined, 204);
+  await page.getByRole('button', {name:'删除所选'}).click();
+  await expect(page.getByRole('dialog')).toContainText('立即失效');
+  const result = page.waitForResponse(r => r.url().endsWith('/invites/batch/delete'));
+  await confirm(page, '删除');
+  expect((await result).status()).toBe(200);
+  await expect(notice(page, '已删除 2 项，拒绝 1 项')).toContainText('资源不可见或已不存在');
+  const rows = admin(page).locator('.el-table__body-wrapper tr');
+  await expect(rows).toHaveCount(0);
+  for (const path of [active,revoked]) await request(page, path+'/reveal', 'POST', {}, undefined, 404);
+
+  const stale = (await request(page,base,'POST',{},undefined,201)).body;
+  site.secrets.push(stale.token);
+  await page.getByRole('menuitem',{name:'刷新页面'}).click();
+  await expect(rows).toHaveCount(1);
+  await request(other, base+'/'+stale.invite.id+'/history', 'DELETE', undefined, undefined, 204);
   await rowAction(page, rows.first(), '查看邀请码');
   await expect(notice(page, '邀请记录不存在')).toBeVisible();
   await expect(page.getByRole('button', {name:'创建邀请'})).toBeVisible();
   await expect(rows).toHaveCount(0);
   await expect(page.getByRole('dialog', {name:'邀请码', exact:true})).toHaveCount(0);
+});
+
+test('an active invitation can be deleted directly without revocation', async ({page, site}) => {
+  await login(page,site.origin);
+  const base='/api/v1/admin/invites';
+  const {invite,token}=(await request(page,base,'POST',{},undefined,201)).body;
+  site.secrets.push(token);
+  await open(page);
+  await page.getByRole('menuitem',{name:'邀请管理',exact:true}).click();
+  const row=admin(page).locator('.el-table__body-wrapper tr').first();
+  await rowAction(page,row,'删除记录');
+  await expect(page.getByRole('dialog')).toContainText('已注册账户不受影响');
+  const result=page.waitForResponse(r=>r.url().endsWith(base+'/'+invite.id+'/history'));
+  await confirm(page,'删除');
+  expect((await result).status()).toBe(204);
+  await expect(notice(page,'邀请记录已删除')).toBeVisible();
+  await expect(row).toHaveCount(0);
+  await request(page,base+'/'+invite.id+'/reveal','POST',{},undefined,404);
+});
+
+test('resource loading can be cancelled and a late read cannot replace the next draft', async ({page,site}) => {
+  await page.addInitScript(()=>{
+    const original = window.fetch;
+    let pending = true;
+    window.fetch = async (...args)=>{
+      if (!pending || !/^\/api\/v1\/admin\/users\/[^/?]+$/u.test(args[0])) return original(...args);
+      pending = false;
+      const response = await original(...args);
+      await response.clone().arrayBuffer();
+      await new Promise(release=>{window.releaseResource = release;});
+      return response;
+    };
+  });
+  await login(page,site.origin);
+  await open(page);
+  const first = admin(page).locator('.el-table__body-wrapper tr').first();
+  const dialog = page.getByRole('dialog',{name:/资源管理/});
+  await rowAction(page,first,'资源管理');
+  await page.waitForFunction(()=>typeof window.releaseResource==='function');
+  await expect(dialog.locator('.el-skeleton').first()).toBeVisible();
+  await expect(dialog.getByRole('button',{name:'确认',exact:true})).toBeDisabled();
+  await dialog.getByRole('button',{name:'取消'}).click();
+  await expect(dialog).toHaveCount(0);
+  await rowAction(page,first,'资源管理');
+  const input = dialog.getByLabel('上传并发',{exact:true});
+  await input.fill('3');
+  await page.evaluate(()=>window.releaseResource());
+  await expect(input).toHaveValue('3');
+  await dialog.getByRole('button',{name:'取消'}).click();
+});
+
+test('quota defaults and runtime isolate old accounts, stale edits and background polling',async({page,site})=>{
+  await login(page,site.origin);
+  const old=await member(page,site);
+  const other=await (await site.context()).newPage();
+  await login(other,site.origin);
+  const defaults='/api/v1/admin/quota-defaults';
+  const publicSpace=(await request(page,'/api/v1/spaces')).body.items.find(s=>s.kind==='public');
+  async function limits(id){
+    const detail=(await request(page,'/api/v1/admin/users/'+id)).body;
+    const base='/api/v1/admin/spaces/';
+    return {
+      private:(await request(page,base+detail.private_space_id+'/quota')).body.quota.limit,
+      contribution:(await request(page,base+publicSpace.id+'/contributions/'+id+'/quota')).body.quota.limit
+    };
+  }
+  const before=await limits(old.id);
+  await open(page);
+  let polls=0, writes=0;
+  page.on('request',r=>{
+    if(r.url().endsWith('/admin/runtime'))polls++;
+    if(r.url().endsWith(defaults) && r.method()==='PUT')writes++;
+  });
+  await page.getByRole('menuitem',{name:'资源管理',exact:true}).click();
+  await expect(admin(page)).toContainText('其中匿名下载');
+  const sampled=admin(page).locator('dt').filter({hasText:'传输采样时间'}).locator('xpath=following-sibling::dd[1]');
+  await expect(sampled).toHaveText(/[0-9]/u);
+  const first=await sampled.textContent();
+  await expect(sampled).not.toHaveText(first,{timeout:14000});
+  expect(polls).toBe(1);
+  await page.getByRole('tab',{name:'分享管理'}).click();
+  await expect(admin(page).getByText('访客会话有效期')).toBeVisible();
+  await page.getByRole('tab',{name:'空间管理'}).click();
+  await page.getByRole('button',{name:'修改默认配额'}).click();
+  const dialog=page.getByRole('dialog',{name:'修改默认配额'});
+  const confirm=dialog.getByRole('button',{name:'确认',exact:true});
+  const nodes=dialog.getByLabel('个人空间节点上限');
+  await nodes.fill('0');
+  await confirm.click();
+  await expect(notice(page,'节点至少为 1')).toBeVisible();
+  expect(writes).toBe(0);
+  const latest=await request(other,defaults);
+  const next={private:{bytes:'1234567',nodes:'111'},contribution:{bytes:'0',nodes:'22'}};
+  await request(other,defaults,'PUT',next,latest.etag);
+  await nodes.fill('123');
+  await confirm.click();
+  await expect(notice(page,'资料已发生变化')).toBeVisible();
+  await expect(nodes).toHaveValue('111');
+  expect(writes).toBe(1);
+  await nodes.fill('123');
+  await confirm.click();
+  await expect(notice(page,'默认配额已更新')).toBeVisible();
+  expect(writes).toBe(2);
+  next.private.nodes='123';
+  expect((await request(other,defaults)).body).toEqual(next);
+  expect(await limits(old.id)).toEqual(before);
+  const secret=(await request(page,'/api/v1/admin/invites','POST',{},undefined,201)).body.token;
+  const password='new-account-1234';
+  site.secrets.push(secret,password);
+  const fresh=(await request(page,'/api/v1/auth/register','POST',{
+    login:'new_account',display_name:'New',password,invite_token:secret,credential_mode:'cookie'
+  },undefined,201)).body;
+  expect(await limits(fresh.id)).toEqual(next);
+  await page.waitForTimeout(10500);
+  expect(polls).toBe(1);
+});
+
+test('lost default quota response rechecks the independent resource and does not replay the write',async({page,site})=>{
+  await page.addInitScript(()=>{
+    const original=window.fetch;
+    window.fetch=async (...args)=>{
+      const response=await original(...args);
+      if(args[0]==='/api/v1/admin/quota-defaults' && args[1]?.method==='PUT'){
+        await response.arrayBuffer();
+        throw new TypeError('Controlled reply loss');
+      }
+      return response;
+    };
+  });
+  await login(page,site.origin);
+  await open(page);
+  const methods=[];
+  page.on('request',r=>{if(r.url().endsWith('/admin/quota-defaults'))methods.push(r.method());});
+  await page.getByRole('menuitem',{name:'资源管理',exact:true}).click();
+  await page.getByRole('tab',{name:'空间管理'}).click();
+  await page.getByRole('button',{name:'修改默认配额'}).click();
+  const dialog=page.getByRole('dialog',{name:'修改默认配额'});
+  const bytes=dialog.getByLabel('个人空间字节上限');
+  await bytes.fill('9007199254740993');
+  await dialog.getByRole('button',{name:'确认',exact:true}).click();
+  await expect(notice(page,'操作结果未知')).toBeVisible();
+  await expect(bytes).toHaveValue('9007199254740993');
+  await dialog.getByRole('button',{name:'取消'}).click();
+  await expect(admin(page).getByRole('button',{name:'修改默认配额'})).toBeEnabled();
+  expect(methods).toEqual(['GET','PUT','GET']);
 });

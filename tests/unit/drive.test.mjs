@@ -73,7 +73,7 @@ function fixture(write) {
     calls.push([path, init.method]);
     if (init.method !== 'GET') return write(path, init);
     if (path === '/api/v1/spaces') return json(spaceList);
-    if (path.includes('/children')) return json({ items: [child], next_cursor: null });
+    if (path.includes('/children')) return json({ items: path.includes(root.id) ? [child] : [], next_cursor: null });
     return reply(path.endsWith(root.id) ? root : child);
   }), user);
   return { api, calls, store: new DriveStore(api) };
@@ -158,7 +158,7 @@ test('batch operations preserve individual unknown outcomes and reject duplicate
  await assert.rejects(store.batchNodes([root]));
  await store.batchNodes([...store.nodes]);
  assert.deepEqual(writes,[[child,second]]);assert.deepEqual(checks,[second.id]);
- assert.match(store.notice,/操作已确认/);assert.match(store.notice,/second：操作结果未知/);
+ assert.match(store.notice,/移入回收站：成功 1 项，结果未知 1 项/);assert.match(store.notice,/second：操作结果未知/);
  await store.go(directoryRoute);assert.equal(store.notice,'');
 });
 
@@ -170,7 +170,7 @@ test('batch admission loss stops writes and directory ancestors reject cycles',a
    moveNodes:async()=>{calls++;throw new ApiError('busy');}};
  const store=new DriveStore(api);await store.go(directoryRoute);
  await store.batchNodes([...store.nodes],root);
- assert.equal(calls,1);assert.match(store.notice,/second：未发送/u);
+ assert.equal(calls,1);assert.match(store.notice,/移动到所选目录：未发送 2 项/u);
  let reads=0;api.node=async()=>{reads++;return {...child,parent_id:child.id};};
  await store.go({kind:'directory',space:root.space_id,node:child.id});assert.equal(store.error,true);assert.equal(reads,1);
 });
@@ -370,4 +370,29 @@ test('directory copy refusals keep the source view and explain the server limit'
         assert.equal(store.directory.id, root.id);
         assert.match(store.notice, reason);
     }
+});
+
+test('manual refresh retains confirmed rows, sorting keeps only the directory and navigation clears it', async () => {
+  const {store} = fixture();
+  await store.go(directoryRoute);
+  const rows = store.nodes;
+  const directory = store.directory;
+  const refresh = store.refresh();
+  assert.equal(store.refreshing, true);
+  assert.equal(store.nodes, rows);
+  assert.equal(store.directory, directory);
+  await refresh;
+  assert.equal(store.refreshing, false);
+  const sorted = store.setSort({by:'updated_at', order:'desc'});
+  assert.equal(store.loading, true);
+  assert.equal(store.refreshing, false);
+  assert.deepEqual(store.nodes, []);
+  assert.equal(store.directory.id, root.id);
+  await sorted;
+  const opening = store.go({...directoryRoute, node: child.id});
+  assert.equal(store.directory, null);
+  assert.deepEqual(store.ancestors, []);
+  await opening;
+  assert.equal(store.directory.id, child.id);
+  store.destroy();
 });

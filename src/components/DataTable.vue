@@ -1,6 +1,7 @@
 <script setup lang="ts" generic="T extends {id:string}">
 import {computed, shallowRef, watch} from 'vue';
-import {ElTable, ElTableColumn, ElButton} from 'element-plus';
+import Placeholder from './skeleton/Placeholder.vue';
+import {ElTable, ElTableColumn, ElButton, ElSkeletonItem, type TableInstance} from 'element-plus';
 import {protectedAction} from '../auth/protected.ts';
 import RowActions from './RowActions.vue';
 import {DEFAULT_PAGE_SIZE} from '../api/pagination.ts';
@@ -8,18 +9,36 @@ import type {TableOptions} from './table.ts';
 import 'element-plus/es/components/table/style/css';
 import 'element-plus/es/components/table-column/style/css';
 
-const {options} = defineProps<{
+const {options, loading, refreshing, skeletonRows = 5} = defineProps<{
     options: TableOptions<T>;
+    loading?: boolean;
+    refreshing?: boolean;
+    skeletonRows?: number;
 }>();
+const slots = defineSlots<{actions?: (props: {row: T}) => unknown}>();
+const table = shallowRef<TableInstance>();
+const locked = computed(() => !!(loading || refreshing));
+const widths = computed(() => [
+    ...(options.bulk?.length ? ['48px'] : []),
+    ...options.columns.map(column => column.width ? column.width + 'px' : 'minmax(80px, 1fr)'),
+    ...(options.actions || slots.actions ? ['180px'] : [])
+]);
 const selected = shallowRef<T[]>([]);
-watch(() => options.rows, () => {
-    selected.value = [];
+watch(locked, busy => {
+    if (busy && selected.value.length) table.value?.clearSelection();
+});
+// Resolve selected IDs against the latest page after a background update.
+watch(() => options.rows, rows => {
+    for (const old of selected.value) {
+        if (!rows.some(row => row.id === old.id)) table.value?.toggleRowSelection(old, false);
+    }
+    select(selected.value);
 });
 
 function bulk(action: {
     run: (rows: T[]) => void;
 }) {
-    protectedAction(() => action.run([...selected.value]));
+    if (!locked.value && selected.value.length) protectedAction(() => action.run([...selected.value]));
 }
 
 const defaultSort = computed(() => options.sort ? {
@@ -27,20 +46,26 @@ const defaultSort = computed(() => options.sort ? {
     order: options.sort.order === 'asc' ? 'ascending' as const : 'descending' as const
 } : {prop: '', order: 'ascending' as const});
 
+// Navigation may reset the server sort without remounting the header.
+watch(() => [defaultSort.value.prop, defaultSort.value.order] as const, ([prop, order], [oldProp, oldOrder]) => {
+    if (prop && (prop !== oldProp || order !== oldOrder)) table.value?.sort(prop, order);
+});
+
 function select(rows: T[]) {
-    selected.value = rows.map(row => options.rows.find(item => item.id === row.id)!);
+    const ids = new Set(rows.map(row => row.id));
+    selected.value = options.rows.filter(row => ids.has(row.id));
 }
 
 function sort({prop, order}: {
     prop: string | null;
     order: string | null;
 }) {
-    if (order && prop)
+    if (!locked.value && order && prop && (prop !== defaultSort.value.prop || order !== defaultSort.value.order))
         options.onSort?.({by: prop, order: order === 'ascending' ? 'asc' : 'desc'});
 }
 </script>
 <template>
-  <div class="data-table">
+  <div class="data-table" :aria-busy="locked" :inert="locked">
     <div v-if="options.bulk?.length" class="selection-toolbar">
       <span>已选 {{ selected.length }} 项（仅当前页）</span>
       <ElButton v-for="action in options.bulk" :key="action.label" :disabled="!selected.length"
@@ -48,18 +73,27 @@ function sort({prop, order}: {
         {{ action.label }}
       </ElButton>
     </div>
-    <ElTable :data="options.rows" row-key="id" :aria-label="options.label"
+    <ElTable ref="table" :data="loading ? [] : options.rows" row-key="id" :aria-label="options.label"
              :empty-text="options.emptyText ?? '暂无内容'"
              :default-sort="defaultSort" @selection-change="select" @sort-change="sort">
-      <ElTableColumn v-if="options.bulk?.length" type="selection" :width="48"/>
+      <template v-if="loading" #empty>
+        <Placeholder>
+          <div v-for="n in skeletonRows" :key="n" class="placeholder-row" :style="{gridTemplateColumns: widths.join(' ')}">
+            <span v-for="(_,i) in widths" :key="i"><ElSkeletonItem variant="text"/></span>
+          </div>
+        </Placeholder>
+      </template>
+      <ElTableColumn v-if="options.bulk?.length" type="selection" reserve-selection :width="48"/>
       <ElTableColumn v-for="column in options.columns" :key="column.key" :prop="column.key" :label="column.label"
                      :sortable="column.sortable?'custom':false" :sort-orders="['ascending','descending']"
                      v-bind="column.width?{width:column.width}:{}" show-overflow-tooltip>
         <template #default="{row}">{{ column.value(row) }}</template>
       </ElTableColumn>
-      <ElTableColumn v-if="options.actions" label="操作" :width="180">
+      <ElTableColumn v-if="options.actions || slots.actions" label="操作" :width="180">
         <template #default="{row}">
-          <RowActions :actions="options.actions!(row)"/>
+          <slot name="actions" :row="row">
+            <RowActions v-if="options.actions" :locked="locked" :actions="options.actions(row)"/>
+          </slot>
         </template>
       </ElTableColumn>
     </ElTable>
@@ -76,6 +110,22 @@ function sort({prop, order}: {
 .data-table {
   margin: 16px 0;
   min-width: 0;
+}
+
+.data-table[aria-busy="true"] :deep(.el-table__empty-text) {
+  width: 100%;
+}
+
+.placeholder-row {
+  display: grid;
+  align-items: center;
+  height: 48px;
+  line-height: normal;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+}
+
+.placeholder-row span {
+  padding: 0 12px;
 }
 
 .data-table :deep(.el-checkbox__original) {

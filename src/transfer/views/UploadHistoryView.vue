@@ -37,7 +37,7 @@ watch(error, message => {
 });
 const supported = Boolean(navigator.locks);
 let alive = true, epoch = 0, lastRevision = -1, snapshot = '', again = false;
-const reading = ref(false);
+const reading = ref(false), replacing = ref(true), refreshing = ref(false);
 let loading: Promise<void> | undefined;
 const controller = new AbortController();
 const store = shallowRef(props.store);
@@ -56,6 +56,7 @@ function load(): Promise<void> {
     })().finally(() => {
         loading = undefined;
         reading.value = false;
+        replacing.value = refreshing.value = false;
     });
     return loading;
 }
@@ -86,6 +87,7 @@ async function readPage() {
             rows.value = page.items;
             next.value = page.next_cursor;
         }
+        replacing.value = false;
         error.value = '';
     } catch (e) {
         if (alive && token === epoch) {
@@ -99,24 +101,28 @@ async function readPage() {
 
 function previousPage() {
     if (reading.value || cursors.value.length < 2) return;
+    replacing.value = true;
     cursors.value.pop();
     void load();
 }
 
 function nextPage() {
     if (reading.value || !next.value) return;
+    replacing.value = true;
     cursors.value = [...cursors.value.slice(-4), next.value];
     void load();
 }
 
 function refresh() {
+    refreshing.value = true;
+    if (error.value) replacing.value = true;
     epoch++;
     cursors.value = [undefined];
     snapshot = '';
     return load();
 }
 
-defineExpose({refresh});
+defineExpose({refresh, busy: replacing});
 const unsubscribe = props.store.subscribe(() => {
     revision.value++;
     triggerRef(store);
@@ -139,6 +145,7 @@ onBeforeUnmount(() => {
 const item = (u: Upload) => store.value.progress.find(p => p.upload_id === u.id);
 
 function status(u: Upload) {
+    if (u.state === 'READY' && u.last_error === 'NAME_CONFLICT') return '名称冲突';
     if (u.state === 'COMPLETED')
         return '上传完成';
     if (u.state === 'CANCELLED')
@@ -162,7 +169,6 @@ async function perform(action: () => Promise<unknown> | void) {
 function confirm(title: string, message: string, label: string, action: () => Promise<unknown>) {
     operation.value = {
         title, message, label, action: async () => {
-            operation.value = null;
             await perform(action);
         }
     };
@@ -181,42 +187,66 @@ async function continueUpload(u: Upload) {
     file.value = null;
 }
 
+const targetRead = shallowRef<AbortController>();
+
+function closeTarget() {
+    targetRead.value?.abort();
+    targetRead.value = undefined;
+    operation.value = null;
+    repeat.value = null;
+    repeatTarget.value = undefined;
+}
+
+async function prepareTarget(read: (signal: AbortSignal) => Promise<void>) {
+    const request = new AbortController();
+    targetRead.value = request;
+    const signal = AbortSignal.any([controller.signal, request.signal]);
+    try {
+        await read(signal);
+    } catch (error) {
+        if (signal.aborted) return;
+        closeTarget();
+        throw error;
+    } finally {
+        if (targetRead.value === request) targetRead.value = undefined;
+    }
+}
+
 async function retarget(u: Upload) {
     const r = local.value.find(r => r.client_upload_id === u.client_upload_id);
-    if (!r)
-        throw Error('缺少本地创建责任，请在原页面处理。');
-    const spaces = await props.drive.spaces(controller.signal);
-    if (!alive)
-        return;
-    operation.value = {
+    if (!r) throw Error('缺少本地创建责任，请在原页面处理。');
+    const draft: DriveOperation = {
         title: '修改完成目标',
+        initial: u.parent_id,
         name: u.name,
         label: '使用所选目录再次完成',
-        spaces: spaces.filter(s => s.id === u.space_id),
         action: (name, target) => perform(() => props.store.retarget(r, target!, name))
     };
+    operation.value = {...draft, reading: true};
+    await prepareTarget(async signal => {
+        const spaces = await props.drive.spaces(signal);
+        if (!signal.aborted) operation.value = {...draft, spaces: spaces.filter(s => s.id === u.space_id)};
+    });
 }
 
 async function reupload(u: Upload) {
-    const current = await props.store.api.get(u.id, controller.signal);
-    if (!['FAILED', 'EXPIRED'].includes(current.state))
-        throw Error(`${u.name}：重新上传需要失败或过期状态，实际为 ${current.state}。`);
-    if (!alive) return;
-    await props.store.observeTerminal(current);
-    if (!alive) return;
-    let target: Node | undefined;
-    if (current.target_path.status === 'available') {
-        try {
-            target = await props.drive.node(current.parent_id, controller.signal);
-        } catch {
-            if (alive) notify('原目标不可用，请选择新目标或取消重传。', 'warning');
+    repeat.value = u;
+    await prepareTarget(async signal => {
+        const current = await props.store.api.get(u.id, signal);
+        signal.throwIfAborted();
+        if (!['FAILED', 'EXPIRED'].includes(current.state))
+            throw Error(`${u.name}：重新上传需要失败或过期状态，实际为 ${current.state}。`);
+        await props.store.observeTerminal(current);
+        signal.throwIfAborted();
+        let target: Node | undefined;
+        if (current.target_path.status === 'available') {
+            target = await props.drive.node(current.parent_id, signal).catch(() => undefined);
+            signal.throwIfAborted();
         }
-    } else
-        notify('原目标不可用，请选择新目标或取消重传。', 'warning');
-    if (alive) {
+        if (!target) notify('原目标不可用，请选择新目标或取消重传。', 'warning');
         repeatTarget.value = target;
         repeat.value = current;
-    }
+    });
 }
 
 async function downloadResult(u: Upload): Promise<void> {
@@ -243,12 +273,12 @@ function actions(u: Upload): RowAction[] {
             reason: '历史文件已删除。'
         }, {
             label: '删除记录',
-            run: () => confirm('删除记录', '仅隐藏历史，不删除文件。', '确认删除记录', () => props.store.hideServer(u.id))
+            run: () => confirm('删除记录', '是否删除此上传记录？已上传的文件将保留。', '确认删除记录', () => props.store.deleteHistory(u.id))
         }];
     if (u.state === 'CANCELLED')
         return [{
             label: '删除记录',
-            run: () => confirm('删除记录', '取消已确认，删除其历史记录。', '确认删除记录', () => props.store.hideServer(u.id))
+            run: () => confirm('删除记录', '取消已确认，删除其历史记录。', '确认删除记录', () => props.store.deleteHistory(u.id))
         }];
     if (terminal(u.state))
         return [{
@@ -257,7 +287,7 @@ function actions(u: Upload): RowAction[] {
             }
         }, {
             label: '删除记录',
-            run: () => confirm('删除记录', '仅隐藏此历史记录。', '确认删除记录', () => props.store.hideServer(u.id))
+            run: () => confirm('删除记录', '是否删除此上传记录？', '确认删除记录', () => props.store.deleteHistory(u.id))
         }];
     const p = item(u), job = props.store.queue.find(j => j.progress === p),
         disabled = !supported || foreign.value.has(u.client_upload_id) || (!p && !local.value.some(r => r.client_upload_id === u.client_upload_id)),
@@ -266,7 +296,7 @@ function actions(u: Upload): RowAction[] {
         label: '取消上传',
         disabled,
         reason,
-        run: () => confirm('取消上传', `是否取消上传 ${u.name}？`, '确认', () => p ? props.store.cancelItem(p) : props.store.hideServer(u.id, true))
+        run: () => confirm('取消上传', `是否取消上传 ${u.name}？`, '确认', () => p ? props.store.cancelItem(p) : props.store.deleteHistory(u.id, true))
     };
     if (u.state === 'READY' && u.last_error)
         return [{
@@ -313,6 +343,7 @@ const options = computed<TableOptions<Upload>>(() => {
         rows: rows.value,
         sort: sort.value,
         onSort: value => {
+            replacing.value = true;
             sort.value = value;
             void refresh();
         },
@@ -342,8 +373,8 @@ function batch(action: 'start' | 'pause' | 'cancel') {
             notify('本页没有可操作的任务。');
             return;
         }
-        const results = await props.store.batchPage(selected, action);
-        if (alive) notify(results.map(r => `${r.name}：${r.message}`).join('\n'));
+        const report = await props.store.batchPage(selected, action);
+        if (alive) notify(report);
     });
 }
 
@@ -400,12 +431,13 @@ function clearRecord(r: RecordValue) {
 </script>
 <template>
   <div class="transfers" aria-label="上传管理">
-    <div class="selection-toolbar">
+    <div class="selection-toolbar" :inert="replacing || refreshing || !!error">
       <ElButton :disabled="!supported" @click="batch('start')">全部开始</ElButton>
       <ElButton :disabled="!supported" @click="batch('pause')">全部暂停</ElButton>
       <ElButton :disabled="!supported" @click="batch('cancel')">全部取消</ElButton>
     </div>
-    <DataTable :options="options"/>
+    <ElButton v-if="error && !replacing" @click="refresh">重试</ElButton>
+    <DataTable v-else :options="options" :loading="replacing" :refreshing="refreshing"/>
     <ElButton v-if="cleanupCandidate" :disabled="store.busy||!supported" @click="clearRecord(cleanupCandidate)">
       释放最早已结束的本地记录名额
     </ElButton>
@@ -416,9 +448,9 @@ function clearRecord(r: RecordValue) {
       <ElButton :disabled="store.busy||!supported" @click="perform(()=>store.inspect(r))">核对创建结果</ElButton>
       <ElButton :disabled="store.busy||!supported" @click="clearRecord(r)">仅删除本地记录</ElButton>
     </article>
-    <DriveOperationDialog v-if="operation" :operation="operation" :drive="drive" @close="operation=null"/>
+    <DriveOperationDialog v-if="operation" :operation="operation" :drive="drive" @close="closeTarget"/>
     <UploadDialog v-if="repeat" :drive="drive" :store="store" v-bind="repeatTarget?{fixed:repeatTarget}:{}"
-                  :repeat="repeat" @close="repeat=null"/>
+                  :repeat="repeat" :reading="!!targetRead" @close="closeTarget"/>
     <Dialog v-if="resumeRecord" :model-value="true" title="继续上传" :busy="working" :confirm-disabled="!file"
             @update:model-value="!working && closeResume()" @confirm="perform(resume)">
       <label>

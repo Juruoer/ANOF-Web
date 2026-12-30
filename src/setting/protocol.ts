@@ -136,14 +136,11 @@ export function revealedInvite(value: unknown, inviteId: string): InviteWithToke
     return result;
 }
 
-export function hiddenInvite(value: unknown, inviteId: string) {
-    const r = object(value);
-    keys(r, ['id', 'hidden_at']);
-    if (id(r.id) !== inviteId) invalid();
-    return {id: inviteId, hidden_at: timestamp(r.hidden_at)};
+export function storage(value: unknown, headers: Headers, instance: string): Storage {
+    return {...storageSnapshot(value, instance), etag: etag(headers.get('etag'), 'storage', [instance])};
 }
 
-export function storage(value: unknown, headers: Headers, instance: string): Storage {
+export function storageSnapshot(value: unknown, instance: string): Omit<Storage, 'etag'> {
     const r = object(value);
     keys(r, ['instance_id', ...storageFields, 'disk_status', 'free_bytes', 'safety_margin_bytes', 'sampled_at']);
     const instanceId = id(r.instance_id);
@@ -163,7 +160,6 @@ export function storage(value: unknown, headers: Headers, instance: string): Sto
     return {
         ...counts,
         instance_id: instanceId,
-        etag: etag(headers.get('etag'), 'storage', [instanceId]),
         disk_status: r.disk_status,
         free_bytes: r.disk_status === 'AVAILABLE' ? decimal(r.free_bytes, INT64_MAX) : null,
         safety_margin_bytes: r.disk_status === 'AVAILABLE' ? decimal(r.safety_margin_bytes, INT64_MAX) : null,
@@ -171,7 +167,7 @@ export function storage(value: unknown, headers: Headers, instance: string): Sto
     };
 }
 
-export function committedUsage(value: Storage): string {
+export function committedUsage(value: Pick<Storage, 'retained_bytes' | 'reserved_bytes'>): string {
     return (BigInt(value.retained_bytes) + BigInt(value.reserved_bytes)).toString();
 }
 

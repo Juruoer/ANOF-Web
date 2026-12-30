@@ -39,7 +39,6 @@ export interface Upload {
     name: string;
     original_parent_id: string;
     original_name: string;
-    history_hidden_at: string | null;
     target_path: { status: 'available'; segments: string[] } | { status: 'unavailable'; segments: null };
     length: string;
     offset: string;
@@ -60,7 +59,7 @@ const nullable = (v: unknown, decode: (v: unknown) => string): string | null => 
 
 export function upload(value: unknown): Upload {
     const r = object(value);
-    keys(r, ['id', 'instance_id', 'client_upload_id', 'space_id', 'parent_id', 'name', 'length', 'offset', 'expected_sha256', 'actual_sha256', 'state', 'result_node_id', 'result_deleted_at', 'created_at', 'last_progress_at', 'expires_at', 'terminal_at', 'last_error', 'max_patch_bytes', 'original_parent_id', 'original_name', 'history_hidden_at', 'target_path']);
+    keys(r, ['id', 'instance_id', 'client_upload_id', 'space_id', 'parent_id', 'name', 'length', 'offset', 'expected_sha256', 'actual_sha256', 'state', 'result_node_id', 'result_deleted_at', 'created_at', 'last_progress_at', 'expires_at', 'terminal_at', 'last_error', 'max_patch_bytes', 'original_parent_id', 'original_name', 'target_path']);
     const u: Upload = {
         id: id(r.id),
         instance_id: id(r.instance_id),
@@ -70,7 +69,6 @@ export function upload(value: unknown): Upload {
         name: validateName(text(r.name)),
         original_parent_id: id(r.original_parent_id),
         original_name: validateName(text(r.original_name)),
-        history_hidden_at: nullable(r.history_hidden_at, timestamp),
         target_path: targetPath(r.target_path),
         length: size(r.length),
         offset: size(r.offset),
@@ -91,7 +89,6 @@ export function upload(value: unknown): Upload {
     if (u.result_deleted_at && (u.state !== 'COMPLETED' || u.result_deleted_at < u.terminal_at!)) invalid();
     if (['READY', 'COMMITTING', 'COMPLETED'].includes(u.state) && (!u.actual_sha256 || u.offset !== u.length || (u.expected_sha256 !== null && u.actual_sha256 !== u.expected_sha256))) invalid();
     if (u.last_error !== null && !['NAME_CONFLICT', 'PARENT_NOT_DIRECTORY', 'DEPTH_LIMIT_EXCEEDED', 'NOT_FOUND', 'CHECKSUM_MISMATCH', 'UPLOAD_CANCELLED', 'UPLOAD_EXPIRED', 'USER_DISABLED', 'STORAGE_FULL', 'TEMPORARILY_UNAVAILABLE', 'INTERNAL_ERROR', 'COMMIT_OUTCOME_UNKNOWN'].includes(u.last_error)) invalid();
-    if (u.history_hidden_at && (!u.terminal_at || u.history_hidden_at < u.terminal_at)) invalid();
     if (u.target_path.status === 'available' && u.target_path.segments.at(-1) !== u.name) invalid();
     return u;
 }

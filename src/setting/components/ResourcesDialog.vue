@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import Placeholder from '../../components/skeleton/Placeholder.vue';
 import {onBeforeUnmount, ref} from 'vue';
-import {ElInput} from 'element-plus';
+import {ElButton, ElInput} from 'element-plus';
 import Dialog from '../../components/Dialog.vue';
 import {notify} from '../../components/notifications.ts';
 import {describeFailure} from '../../api/errors.ts';
@@ -11,20 +12,23 @@ import {changed, loadResources, saveResources, type Resource} from '../resources
 const {api, user} = defineProps<{api: AdminApi; user?: User}>();
 const emit = defineEmits<{close: []}>();
 const sections = ref<Resource[]>([]);
-const saving = ref(false);
+const saving = ref(false), loading = ref(false);
+const groups = user ? ['个人空间配额', '公共空间贡献配额', '上传并发', '下载并发', '账户速率'] : ['用户默认速率'];
 const controller = new AbortController();
 const signal = controller.signal;
 onBeforeUnmount(() => controller.abort());
 
 async function read() {
+    loading.value = true;
     try {
         const result = await loadResources(api, user?.id ?? null, signal);
         if (!signal.aborted) sections.value = result;
     } catch (error) {
         if (!signal.aborted) {
             notify(describeFailure(error), 'error');
-            emit('close');
         }
+    } finally {
+        if (!signal.aborted) loading.value = false;
     }
 }
 void read();
@@ -50,9 +54,15 @@ async function save() {
 
 <template>
   <Dialog :model-value="true" :title="user ? '资源管理 · ' + user.login : '修改用户默认速率'"
-          :busy="saving" :confirm-disabled="!sections.some(changed) || sections.some(s => s.blocked)"
+          :busy="saving" :reading="loading" :confirm-disabled="!sections.some(changed) || sections.some(s => s.blocked)"
           @close="controller.abort(); emit('close')" @confirm="save">
-    <div v-if="!sections.length">正在读取配置…</div>
+    <div v-if="loading" class="resources" aria-hidden="true">
+      <fieldset v-for="group in groups" :key="group">
+        <legend>{{ group }}</legend>
+        <Placeholder :lines="2"/>
+      </fieldset>
+    </div>
+    <ElButton v-else-if="!sections.length" @click="read">重试</ElButton>
     <div v-else class="resources">
       <fieldset v-for="section in sections" :key="section.title" :disabled="saving">
         <legend>{{ section.title }} <strong>{{ section.status }}</strong></legend>
@@ -73,6 +83,7 @@ async function save() {
 
 <style scoped>
 .resources {
+  width: min(28rem, 70vw);
   display: grid;
   gap: 10px;
   max-height: 60vh;

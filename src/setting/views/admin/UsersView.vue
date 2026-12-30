@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import Placeholder from '../../../components/skeleton/Placeholder.vue';
 import ResourcesDialog from '../../components/ResourcesDialog.vue';
 import DataTable from '../../../components/DataTable.vue';
 import {ElButton} from 'element-plus';
@@ -19,15 +20,18 @@ const {s, confirm, isAlive} = context;
 const resourceUser = shallowRef<User>();
 const deletion = shallowRef<{profiles: AdminUser[]; skipped: string[]; bulk: boolean} | null>(null);
 const viewingTasks = ref(false);
-let preparing: AbortController | null = null;
-onBeforeUnmount(() => {
-    preparing?.abort();
-});
+const preparing = shallowRef<AbortController>();
+function closeDeletion() {
+    preparing.value?.abort();
+    preparing.value = undefined;
+    deletion.value = null;
+}
+onBeforeUnmount(closeDeletion);
 
 async function openDeletion(users: User[], bulk: boolean) {
-    preparing?.abort();
+    closeDeletion();
     const read = new AbortController();
-    preparing = read;
+    preparing.value = read;
     const profiles: AdminUser[] = [], skipped: string[] = [];
     try {
         for (const user of users) {
@@ -45,7 +49,7 @@ async function openDeletion(users: User[], bulk: boolean) {
     } catch (error) {
         if (!read.signal.aborted) notify(describeFailure(error), 'error');
     } finally {
-        if (preparing === read) preparing = null;
+        if (preparing.value === read) preparing.value = undefined;
     }
 }
 
@@ -117,13 +121,16 @@ const users = computed<TableOptions<User>>(() => ({
 </script>
 
 <template>
-  <ElButton link type="primary" @click="viewingTasks=true">查看正在注销的用户</ElButton>
-  <DataTable :options="users"/>
+  <ElButton v-if="!s.error" link type="primary" @click="viewingTasks=true">查看正在注销的用户</ElButton>
+  <DataTable v-if="!s.error" :options="users" :loading="s.loading && !s.refreshing" :refreshing="s.refreshing || s.writing"/>
   <ResourcesDialog v-if="resourceUser" :api="s.api" :user="resourceUser" @close="resourceUser=undefined"/>
   <DeletionTasksDialog v-if="viewingTasks" :api="s.api" @close="viewingTasks=false"/>
-  <DeletionDialog v-if="deletion" title="注销用户" password-label="管理员当前密码"
-                  @close="deletion=null" @submit="submitDeletion">
-    <p>注销目标（{{ deletion.profiles.length }} 人）：{{ deletion.profiles.map(p => p.user.login).join('、') }}</p>
-    <p v-if="deletion.skipped.length">跳过管理员：{{ deletion.skipped.join('、') }}</p>
+  <DeletionDialog v-if="deletion || preparing" title="注销用户" password-label="管理员当前密码"
+                  :reading="!!preparing" @close="closeDeletion" :submit="submitDeletion">
+    <Placeholder v-if="preparing" :lines="2"/>
+    <template v-else-if="deletion">
+      <p>注销目标（{{ deletion.profiles.length }} 人）：{{ deletion.profiles.map(p => p.user.login).join('、') }}</p>
+      <p v-if="deletion.skipped.length">跳过管理员：{{ deletion.skipped.join('、') }}</p>
+    </template>
   </DeletionDialog>
 </template>

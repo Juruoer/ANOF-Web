@@ -12,7 +12,7 @@ import {useDeletionTasks, type TaskRow} from '../useDeletionTasks.ts';
 
 const {api} = defineProps<{api: AdminApi}>();
 const emit = defineEmits<{close: []}>();
-const {filter, loading, error, rows, next, previous, refresh, nextPage, previousPage, cancel} = useDeletionTasks(api);
+const {filter, loading, error, rows, next, previous, refresh, reload, nextPage, previousPage, cancel} = useDeletionTasks(api);
 watch(filter, refresh, {immediate: true, flush: 'sync'});
 watch(error, message => { if (message) notify(message, 'error'); });
 onBeforeUnmount(cancel);
@@ -22,7 +22,7 @@ const phases = {TRANSFERS: '处理传输', PRIVATE_TREE: '清理个人空间', F
 const reasons = {STORAGE_UNAVAILABLE: '存储暂不可用，服务端将重试', INTEGRITY_ERROR: '完整性错误，需管理员检查实例'};
 const options = computed<TableOptions<TaskRow>>(() => ({
     label: '正在注销的用户', rows: rows.value,
-    emptyText: loading.value ? '正在读取…' : error.value ? '读取失败' : `没有${states[filter.value]}的注销任务`,
+    emptyText: error.value ? '读取失败' : `没有${states[filter.value]}的注销任务`,
     columns: [
         {key: 'login_name', label: '登录名', value: t => t.login_name ?? t.user_id},
         {key: 'state', label: '状态', value: t => states[t.state]},
@@ -41,9 +41,9 @@ const options = computed<TableOptions<TaskRow>>(() => ({
         <ElRadioButton value="PROCESSING">处理中</ElRadioButton>
         <ElRadioButton value="BLOCKED">受阻</ElRadioButton>
       </ElRadioGroup>
-      <ElButton text :disabled="loading" @click="refresh">刷新</ElButton>
+      <ElButton text :loading="loading" @click="reload">刷新</ElButton>
     </div>
-    <div class="tasks" :aria-busy="loading"><DataTable :options="options"/></div>
+    <div class="tasks" :aria-busy="loading"><DataTable :options="options" :loading="loading && !rows.length" :refreshing="loading"/></div>
     <template #footer><ElButton @click="emit('close')">关闭</ElButton></template>
   </Dialog>
 </template>

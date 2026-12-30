@@ -47,3 +47,18 @@ test('teleported row commands recheck current admission at activation',()=>{
  click();assert.equal(writes,0);permitted=true;click();assert.equal(writes,1);
  permitted=false;click();assert.equal(writes,1);setProtectedAdmission(()=>false);
 });
+
+test('upload conflicts are grouped separately from failures and interruptions',t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const shown=[];
+ const notices=createUploadNotices((message,kind)=>shown.push({message,kind}));
+ notices.add('one.txt','conflict');
+ t.mock.timers.tick(500);
+ notices.add('two.txt','conflict');
+ notices.add('three.txt','conflict');
+ t.mock.timers.tick(500);
+ assert.deepEqual(shown,[
+  {message:'文件 one.txt 名称冲突，请在上传面板中修改',kind:'warning'},
+  {message:'two.txt 等多个文件命名冲突，请在上传面板中修改',kind:'warning'}
+ ]);
+});

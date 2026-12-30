@@ -18,7 +18,7 @@ export class DriveStore {
 
     async setSort(sort: Sort): Promise<void> {
         this.sort = sort;
-        await this.refresh();
+        await this.refresh(false);
     }
 
     route: DriveRoute = {kind: 'spaces'};
@@ -32,6 +32,7 @@ export class DriveStore {
     cursor: string | undefined;
     previous: (string | undefined)[] = [];
     loading = false;
+    refreshing = false;
     writing = false;
     notice = '';
     error = false;
@@ -67,11 +68,11 @@ export class DriveStore {
         await this.#read(route);
     }
 
-    async refresh(): Promise<void> {
+    async refresh(retain = true): Promise<void> {
         if (!this.writing) {
             this.previous = [];
             this.notice = '';
-            await this.#read(this.route);
+            await this.#read(this.route, undefined, retain);
         }
     }
 
@@ -111,22 +112,28 @@ export class DriveStore {
         await this.#read(this.route, this.previous.pop());
     }
 
-    async #read(route: DriveRoute, cursor?: string): Promise<void> {
+    async #read(route: DriveRoute, cursor?: string, retain = false): Promise<void> {
         if (!this.#alive) return;
         const epoch = ++this.#epoch;
         this.#controller.abort();
         this.#controller = new AbortController();
         const signal = this.#controller.signal;
+        const sameRoute = this.route === route;
         this.route = route;
         this.cursor = cursor;
+        this.refreshing = retain && !this.error && !this.loading;
         this.loading = true;
         this.error = false;
-        this.directory = null;
-        this.detail = null;
-        this.nodes = [];
-        this.trash = [];
-        this.spaces = [];
-        this.next = null;
+        if (!sameRoute) {
+            this.directory = null;
+            this.ancestors = [];
+            this.detail = null;
+        }
+        if (!this.refreshing) {
+            this.nodes = [];
+            this.trash = [];
+            this.next = null;
+        }
         this.onChange();
         try {
             const spaces = await this.api.spaces(signal);
@@ -172,11 +179,17 @@ export class DriveStore {
             this.ancestors = ancestors;
         } catch (error) {
             if (epoch !== this.#epoch || !this.#alive) return;
+            this.nodes = [];
+            this.trash = [];
+            this.directory = null;
+            this.ancestors = [];
+            this.next = null;
             this.error = true;
             this.notice = describeFailure(error);
         } finally {
             if (epoch === this.#epoch && this.#alive) {
                 this.loading = false;
+                this.refreshing = false;
                 this.onChange();
             }
         }
@@ -241,7 +254,7 @@ export class DriveStore {
         const signal = this.#controller.signal;
         let report = '';
         await this.mutate(async () => {
-            report = await selectionReport(nodes, n => n.name, skipped,
+            report = await selectionReport(parent ? '移动到所选目录' : '移入回收站', nodes, n => n.name, skipped,
                 eligible => parent ? this.api.moveNodes(eligible, parent.id) : this.api.trashNodes(eligible),
                 async node => {
                     if (parent) {
@@ -259,7 +272,7 @@ export class DriveStore {
         const signal = this.#controller.signal;
         let report = '';
         await this.mutate(async () => {
-            report = await selectionReport(items, t => t.name, new Map(),
+            report = await selectionReport(purge ? '永久删除' : '恢复到原位置', items, t => t.name, new Map(),
                 eligible => purge ? this.api.purgeItems(eligible) : this.api.restoreItems(eligible),
                 async item => {
                     const observations: string[] = [];
@@ -271,8 +284,8 @@ export class DriveStore {
                         observations.push('回收站条目当前不可见');
                     }
                     try {
-                        const node = await this.api.node(item.root_node_id, signal);
-                        observations.push(`当前父目录 ID：${node.parent_id}`);
+                        await this.api.node(item.root_node_id, signal);
+                        observations.push('原根节点当前可见');
                     } catch (error) {
                         if (!(error instanceof ApiError && error.status === 404)) throw error;
                         observations.push('原根节点当前不可见');

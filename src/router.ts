@@ -1,5 +1,5 @@
 const routes = [
-    'login', 'register', 'account', 'password', 'capacity', 'transfers', 'upload',
+    'login', 'register', 'account', 'password', 'capacity', 'shares', 'transfers', 'upload',
     'private/files', 'private/trash', 'public/files', 'public/trash',
     'admin/users', 'admin/invites', 'admin/resources',
 ] as const;

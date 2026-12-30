@@ -36,7 +36,7 @@ def run_command(args, **kwargs):
     return result.stdout
 
 
-def initialize(executable, root):
+def initialize(executable, root, encrypted):
     master, slave = pty.openpty()
     def terminal():
         os.setsid()
@@ -44,6 +44,13 @@ def initialize(executable, root):
     args = [executable, 'init', '--root', str(root), '--admin-login', 'administrator',
             '--admin-display-name', 'Administrator', '--development-http',
             '--content-budget-bytes', '10485760', '--disk-safety-min-bytes', '0', '--disk-safety-percent', '0']
+    if encrypted:
+        # Only the server reads this per-instance key outside the instance and static roots.
+        key = root.parent / 'content.key'
+        with key.open('xb') as output:
+            output.write(os.urandom(32))
+        key.chmod(0o400)
+        args += ['--content-key-file', str(key)]
     for scope in ('private', 'public', 'contribution'):
         args += [f'--{scope}-bytes', '1048576', f'--{scope}-nodes', '100']
     proc = subprocess.Popen(args, stdin=slave, stdout=slave, stderr=slave, preexec_fn=terminal)
@@ -66,10 +73,9 @@ def initialize(executable, root):
         os.close(master)
 
 
-def port():
-    with socket.socket() as reservation:
-        reservation.bind(('127.0.0.1', 0))
-        return reservation.getsockname()[1]
+def reserve_port(reservation):
+    reservation.bind(('127.0.0.1', 0))
+    return reservation.getsockname()[1]
 
 
 class Child:
@@ -99,33 +105,59 @@ class Child:
         require(not self.thread.is_alive() and not self.overflow, 'child log limit or drain failure')
 
 
+def ready_port(backend):
+    deadline = time.monotonic() + 10
+    backend_port = None
+    # peek 后继续由专属读线程有界排空，不让 stdout 管道阻塞业务。
+    while backend_port is None:
+        require(time.monotonic() < deadline and backend.proc.poll() is None, 'backend readiness deadline')
+        for line in bytes(backend.log).splitlines():
+            try:
+                record = json.loads(line)
+                if record.get('event') == 'ANOF_READY': backend_port = int(record['port'])
+            except (ValueError, TypeError):
+                pass
+        time.sleep(.02)
+    return backend_port
+
+
 def serve(args):
     os.umask(0o077)
     # 后端只使用自身构建时链接配置，不继承浏览器私有动态库设置。
     os.environ.pop('LD_LIBRARY_PATH', None)
     os.environ.pop('ALSA_CONFIG_PATH', None)
-    require(run_command([args.anof, '--version']).strip() == b'ANOF 0.2.5', 'expected ANOF 0.2.5')
-    with tempfile.TemporaryDirectory(prefix='anof-web-e2e-') as directory:
+    require(run_command([args.anof, '--version']).strip() == b'ANOF 0.3.1', 'expected ANOF 0.3.1')
+    mode = os.environ.get('ANOF_TEST_CONTENT', 'plain')
+    require(mode in ('plain', 'encrypted'), 'invalid fixture content mode')
+    # ANOF disallows writable ancestors such as /tmp for the external content key.
+    parent = Path.home() if mode == 'encrypted' else None
+    with (tempfile.TemporaryDirectory(prefix='anof-web-e2e-', dir=parent) as directory,
+          socket.socket() as public_socket, socket.socket() as other_socket):
         base = Path(directory)
         root = base / 'instance'; root.mkdir()
-        initialize(args.anof, root)
+        initialize(args.anof, root, mode == 'encrypted')
         metadata = root / '.anof'
-        require(json.loads((metadata / 'instance.json').read_text())['format_version'] == 11, 'unexpected instance format')
+        require(json.loads((metadata / 'instance.json').read_text())['format_version'] == 13, 'unexpected instance format')
         db = sqlite3.connect((metadata / 'metadata.sqlite3').as_uri() + '?mode=ro', uri=True)
         try:
-            require(db.execute('PRAGMA user_version').fetchone() == (11,), 'unexpected database format')
+            require(db.execute('PRAGMA user_version').fetchone() == (13,), 'unexpected database format')
         finally:
             db.close()
-        public_port, other_port = port(), port()
+        # Keep both ports distinct and unavailable to the backend while it binds its own port.
+        public_port, other_port = reserve_port(public_socket), reserve_port(other_socket)
         origin = f'https://localhost:{public_port}'
         config = root / '.anof/config.toml'
         value = config.read_text()
+        storage = 'plain' if mode == 'plain' else 'xchacha20poly1305-v1'
+        require(re.search(rf'^mode\s*=\s*"{storage}"$', value, re.MULTILINE), 'unexpected fixture content mode')
         overrides = {'port': '0', 'development_http': 'false', 'web_enabled': 'true',
                 'public_origin': json.dumps(origin), 'trusted_proxies': '["127.0.0.1"]'}
         if args.upload_rate:
             overrides['default_upload_rate_kib_s'] = str(args.upload_rate)
         if args.admission_limit == 'user':
             overrides['max_active_uploads_per_user'] = '2'
+        elif args.admission_limit == 'records':
+            overrides['max_upload_records_per_user'] = '1'
         elif args.admission_limit == 'instance':
             overrides['max_active_uploads_total'] = '1'
         for name, replacement in overrides.items():
@@ -183,19 +215,9 @@ extendedKeyUsage = serverAuth
         secrets = [PASSWORD]
         try:
             backend = Child([args.anof, 'serve', '--root', str(root)])
-            deadline = time.monotonic() + 10
-            backend_port = None
-            # peek 后继续由专属读线程有界排空，不让 stdout 管道阻塞业务。
-            while backend_port is None:
-                require(time.monotonic() < deadline and backend.proc.poll() is None, 'backend readiness deadline')
-                for line in bytes(backend.log).splitlines():
-                    try:
-                        record = json.loads(line)
-                        if record.get('event') == 'ANOF_READY': backend_port = int(record['port'])
-                    except (ValueError, TypeError):
-                        pass
-                time.sleep(.02)
-            headers = ['Authorization', 'Cookie', 'Origin', 'X-ANOF-Request', 'Content-Type', 'Content-Length',
+            backend_port = ready_port(backend)
+            prior_log = b''
+            headers = ['Authorization', 'Cookie', 'Origin', 'X-ANOF-Request', 'X-ANOF-Share', 'Content-Type', 'Content-Length',
                        'If-Match', 'If-None-Match', 'Range', 'If-Range', 'Upload-Offset']
             forwarded = '\n'.join(f'proxy_set_header {h} $http_{h.lower().replace("-", "_")};' for h in headers)
             upstream = f'''proxy_pass http://127.0.0.1:{backend_port};
@@ -234,6 +256,8 @@ extendedKeyUsage = serverAuth
                     }}
                 }}''')
             run_command([args.nginx, '-t', '-p', str(base) + '/', '-c', str(conf), '-e', str(base / 'nginx-error.log')])
+            public_socket.close()
+            other_socket.close()
             proxy = Child([args.nginx, '-p', str(base) + '/', '-c', str(conf), '-e', str(base / 'nginx-error.log')])
             deadline = time.monotonic() + 5
             tls = ssl.create_default_context(cafile=str(ca))
@@ -252,6 +276,17 @@ extendedKeyUsage = serverAuth
             control = sys.stdin.buffer.readline(65537)
             require(len(control) <= 65536, 'fixture control limit')
             message = json.loads(control)
+            if message == {'restart': True}:
+                # Reuse the original upstream port, data and HTTPS origin.
+                backend.stop()
+                require(backend.proc.returncode == 0, 'process exit failure')
+                prior_log = bytes(backend.log)
+                config.write_text(re.sub(r'^port = 0$', f'port = {backend_port}', value, flags=re.MULTILINE))
+                backend = Child([args.anof, 'serve', '--root', str(root)])
+                require(ready_port(backend) == backend_port, 'unexpected port after restart')
+                print('restarted', flush=True)
+                require(select.select([sys.stdin], [], [], 180)[0], 'fixture lifetime deadline')
+                message = json.loads(sys.stdin.buffer.readline(65537))
             require(message.get('stop') is True, 'invalid fixture control')
             secrets.extend(message.get('secrets', []))
         finally:
@@ -261,7 +296,7 @@ extendedKeyUsage = serverAuth
                     try: child.stop(sig)
                     except Exception as error: failures.append(error)
             if failures: raise failures[0]
-        logs = bytes(backend.log) + bytes(proxy.log)
+        logs = prior_log + bytes(backend.log) + bytes(proxy.log)
         error_log = base / 'nginx-error.log'
         require(error_log.stat().st_size < 1048576, 'proxy log limit')
         logs += error_log.read_bytes()
@@ -274,7 +309,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     for name in ('anof', 'nginx', 'openssl', 'dist'): parser.add_argument('--' + name, required=True)
     parser.add_argument('--upload-rate', type=int, default=0)
-    parser.add_argument('--admission-limit', choices=['default', 'user', 'instance'], default='default')
+    parser.add_argument('--admission-limit', choices=['default', 'user', 'instance', 'records'], default='default')
     args = parser.parse_args()
     def interrupted(_signal, _frame):
         raise RuntimeError('fixture interrupted')

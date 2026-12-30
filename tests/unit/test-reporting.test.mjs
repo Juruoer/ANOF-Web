@@ -11,3 +11,14 @@ test('browser diagnostics retain failures and source locations without credentia
   assert.match(info.errors[0].stack, /admin.spec.mjs:9:3/);
   assert.equal(info.annotations[0].type, 'safe-failure');
 });
+
+test('fixture startup and cleanup diagnostics retain only known categories', () => {
+  for (const phase of ['startup','shutdown failed']) {
+    const prefix = `Error: Fixture ${phase}: Browser fixture failed: `;
+    const info = {errors: [{message: prefix + 'initialization failure\n'}, {message: prefix + 'initialization failure\nprivate text'}], annotations: []};
+    sanitizeErrors(info);
+    assert.equal(info.errors.length, 2);
+    assert.equal(info.annotations.filter(a => a.description === `Fixture ${phase}: initialization failure`).length, 1);
+    assert.ok(!JSON.stringify(info).includes('private text'));
+  }
+});

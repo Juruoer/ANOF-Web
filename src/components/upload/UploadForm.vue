@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import Placeholder from '../../components/skeleton/Placeholder.vue';
 import {notify} from '../notifications.ts';
 import {computed, ref, shallowRef, onMounted, onBeforeUnmount} from 'vue';
 import {ElInput, ElButton} from 'element-plus';
@@ -24,6 +25,7 @@ const emit = defineEmits<{
 const files = shallowRef<File[]>([]), names = ref<string[]>([]), target = shallowRef<Node | null>(props.fixed ?? null),
     spaces = shallowRef<Space[]>([]);
 const controller = new AbortController();
+const loading = ref(!props.fixed);
 let alive = true, request = 0;
 const fileInput = ref<HTMLInputElement>();
 const picker = ref<InstanceType<typeof DestinationPicker>>();
@@ -31,13 +33,20 @@ const picker = ref<InstanceType<typeof DestinationPicker>>();
 async function refresh() {
     if (props.fixed) return;
     const current = ++request;
+    loading.value = true;
     try {
         const result = await props.drive.spaces(controller.signal);
         if (!alive || current !== request) return;
         spaces.value = result;
         await picker.value?.refresh(result);
     } catch (error) {
-        if (alive && current === request) notify(describeFailure(error), 'error');
+        if (alive && current === request) {
+            target.value = null;
+            spaces.value = [];
+            notify(describeFailure(error), 'error');
+        }
+    } finally {
+        if (current === request) loading.value = false;
     }
 }
 
@@ -67,6 +76,7 @@ function drop(event: DragEvent) {
 }
 
 function submit() {
+    if (loading.value || !files.value.length) return;
     protectedAction(() => {
         try {
             if (!target.value)
@@ -87,7 +97,7 @@ function submit() {
     });
 }
 
-defineExpose({refresh, submit, ready: computed(() => !!target.value && !!files.value.length)});
+defineExpose({refresh, submit, ready: computed(() => !loading.value && !!target.value && !!files.value.length)});
 </script>
 <template>
   <component :is="inDialog ? 'div' : 'form'" class="upload-fields" @submit.prevent="submit">
@@ -102,10 +112,15 @@ defineExpose({refresh, submit, ready: computed(() => !!target.value && !!files.v
       </li>
     </ul>
     <p v-if="fixed">上传位置：{{ fixed.name || '空间根目录' }}</p>
-    <DestinationPicker ref="picker" v-else-if="spaces.length" :api="drive" :spaces="spaces"
+    <DestinationPicker ref="picker" v-else-if="spaces.length" :inert="loading" :api="drive" :spaces="spaces"
                        @select="target=$event"/>
+    <fieldset v-else :aria-busy="loading">
+      <legend>选择目标目录</legend>
+      <Placeholder v-if="loading"/>
+      <ElButton v-else @click="refresh">重试</ElButton>
+    </fieldset>
     <div v-if="!inDialog" class="dialog-actions">
-      <ElButton native-type="submit" type="primary" :disabled="!target||!files.length">确认上传</ElButton>
+      <ElButton native-type="submit" type="primary" :disabled="loading||!target||!files.length">确认上传</ElButton>
     </div>
   </component>
 </template>

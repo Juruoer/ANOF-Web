@@ -18,14 +18,14 @@ export function useDeletionTasks(api: Pick<AdminApi, 'deletions'>) {
         active?.abort();
     }
 
-    async function read(cursor?: string, history: (string | undefined)[] = []) {
+    async function read(cursor?: string, history: (string | undefined)[] = [], retain = false) {
         cancel();
         const controller = new AbortController();
         active = controller;
         const state = filter.value;
         loading.value = true;
         error.value = '';
-        rows.value = [];
+        if (!retain) rows.value = [];
         next.value = null;
         previous.value = [];
         try {
@@ -44,7 +44,10 @@ export function useDeletionTasks(api: Pick<AdminApi, 'deletions'>) {
             current = cursor;
             previous.value = history;
         } catch (cause) {
-            if (!controller.signal.aborted) error.value = describeFailure(cause);
+            if (!controller.signal.aborted) {
+                rows.value = [];
+                error.value = describeFailure(cause);
+            }
         } finally {
             if (active === controller) loading.value = false;
         }
@@ -58,5 +61,5 @@ export function useDeletionTasks(api: Pick<AdminApi, 'deletions'>) {
         if (previous.value.length) return read(previous.value.at(-1), previous.value.slice(0, -1));
     }
 
-    return {filter, loading, error, rows, next, previous, refresh: () => read(), nextPage, previousPage, cancel};
+    return {filter, loading, error, rows, next, previous, refresh: () => read(), reload: () => read(undefined, [], true), nextPage, previousPage, cancel};
 }

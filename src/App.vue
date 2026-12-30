@@ -3,6 +3,9 @@ import {notify} from './components/notifications.ts';
 import {onMounted, proxyRefs, ref, shallowRef, watch} from 'vue';
 import Topbar from './layout/Topbar.vue';
 import Sidebar from './layout/Sidebar.vue';
+import {readSharedEntry} from './share/access.ts';
+import Placeholder from './components/skeleton/Placeholder.vue';
+import SharedView from './share/views/SharedView.vue';
 import Workspace from './layout/Workspace.vue';
 import TransferPanel from './transfer/components/TransferPanel.vue';
 import Dialog from './components/Dialog.vue';
@@ -10,7 +13,8 @@ import {useAppSession} from './composables/useAppSession.ts';
 import {describeFailure} from './api/errors.ts';
 import {navigate} from './router.ts';
 
-const app = location.protocol === 'https:' ? proxyRefs(useAppSession()) : null;
+const initial = readSharedEntry();
+const app = location.protocol === 'https:' ? proxyRefs(useAppSession(initial)) : null;
 const workspace = ref<InstanceType<typeof Workspace>>();
 const refreshing = ref(false);
 const logoutVisible = ref(false);
@@ -19,7 +23,7 @@ onMounted(() => {
 });
 const pendingSearch = shallowRef<{ kind: 'private' | 'public'; query: string } | null>(null);
 
-watch(() => app?.state.epoch, () => {
+watch([() => app?.state.epoch, () => app?.guest], () => {
     pendingSearch.value = null;
     logoutVisible.value = false;
 }, {flush: 'sync'});
@@ -56,6 +60,11 @@ async function logout() {
 
 <template>
   <h1 v-if="!app" id="app-title">ANOF</h1>
+  <template v-else-if="app.guest">
+    <Placeholder v-if="app.state.phase==='checking' || app.checkingGuest" :lines="3"/>
+    <SharedView v-else :entry="app.guest" :epoch="app.state.epoch"
+                :display-name="app.blocked ? undefined : app.state.user?.display_name"/>
+  </template>
   <template v-else>
     <div class="desktop-shell"
          :class="[{ 'anonymous-shell': app.state.phase!=='authenticated' }, 'route-' + (app.route ?? 'unknown')]">
@@ -74,7 +83,7 @@ async function logout() {
         <p>退出会停止本地上传并清除本页保留的文件。服务器已接纳的任务和浏览器下载可能继续。</p>
       </Dialog>
     </div>
-    <TransferPanel :key="app.state.epoch" :store="app.upload" :gated="app.blocked"/>
+    <TransferPanel :key="app.state.epoch" :store="app.upload" :drive="app.drive" :gated="app.blocked"/>
   </template>
 </template>
 

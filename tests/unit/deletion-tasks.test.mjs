@@ -42,3 +42,18 @@ test('switching the filter or closing discards superseded task reads', async () 
     assert.deepEqual(tasks.rows.value, []);
     assert.equal(tasks.next.value, null);
 });
+
+test('explicit task reload retains visible rows until a checked response replaces them', async () => {
+    let result = Promise.resolve({items:[{user_id:'visible'}], next_cursor:null});
+    const tasks = useDeletionTasks({deletions: () => result});
+    await tasks.refresh();
+    const gate = Promise.withResolvers();
+    result = gate.promise;
+    const pending = tasks.reload();
+    assert.equal(tasks.loading.value,true);
+    assert.equal(tasks.rows.value[0].id,'visible');
+    gate.resolve({items:[],next_cursor:null});
+    await pending;
+    assert.deepEqual(tasks.rows.value,[]);
+    assert.equal(tasks.loading.value,false);
+});

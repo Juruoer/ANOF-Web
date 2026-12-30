@@ -1,4 +1,5 @@
 import {computed, onScopeDispose, ref, shallowRef} from 'vue';
+import {readSharedEntry, type SharedEntry} from '../share/access.ts';
 import {ApiClient} from '../api/client.ts';
 import {ACCOUNT_DISABLED, IdentityStore, INVALID_CREDENTIALS} from '../auth/store.ts';
 import {setProtectedAdmission} from '../auth/protected.ts';
@@ -10,7 +11,9 @@ import type {TransferStore} from '../transfer/store.ts';
 import {clearNotifications, notify} from '../components/notifications.ts';
 import {adminSection, parseRoute, type Route} from '../router.ts';
 
-export function useAppSession() {
+export function useAppSession(initial: SharedEntry | null) {
+    const guest = shallowRef(initial);
+    const checkingGuest = ref(false);
     const api = new ApiClient(location.origin);
     const identity = new IdentityStore(api);
     const state = shallowRef(identity.state);
@@ -45,6 +48,7 @@ export function useAppSession() {
         }
         if (blocked.value) transfers.pause();
         upload.value = next.user ? transfers.get(next.user) : null;
+        if (guest.value) return;
         if (next.notice && (next.notice !== previous.notice || next.epoch !== previous.epoch)) {
             if (next.verification === 'failed' || next.notice === INVALID_CREDENTIALS || next.notice === ACCOUNT_DISABLED) notify(next.notice, 'error');
             else if (next.notice === '显示名称已更新。') notify(next.notice, 'success');
@@ -82,7 +86,24 @@ export function useAppSession() {
     const unsubscribe = identity.subscribe(update);
     const events = new AbortController();
     const options = {signal: events.signal};
-    window.addEventListener('hashchange', update, options);
+    window.addEventListener('hashchange', () => {
+        const prior = guest.value;
+        guest.value = readSharedEntry();
+        if (prior || guest.value) clearNotifications();
+        if (guest.value) {
+            page.value = null;
+            if (state.value.phase === 'anonymous' && !state.value.logoutUnconfirmed && !checkingGuest.value) {
+                checkingGuest.value = true;
+                void identity.refreshAutomatically().finally(() => { checkingGuest.value = false; });
+            }
+            return;
+        }
+        if (prior && state.value.logoutUnconfirmed) notify(state.value.notice, 'warning');
+        if (prior && (state.value.phase === 'anonymous' || location.hash === '#/login')) {
+            void identity.refreshAutomatically();
+        }
+        update();
+    }, options);
     window.addEventListener('pagehide', () => identity.suspend(), options);
     window.addEventListener('pageshow', event => {
         if (event.persisted) void identity.refreshAutomatically();
@@ -100,5 +121,5 @@ export function useAppSession() {
     });
     update();
     void identity.refreshAutomatically();
-    return {identity, state, blocked, route, page, quota, drive, admin, upload};
+    return {guest, checkingGuest, identity, state, blocked, route, page, quota, drive, admin, upload};
 }

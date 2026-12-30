@@ -1,21 +1,17 @@
 <script setup lang="ts">
+import {ElButton} from 'element-plus';
 import {watch, triggerRef, computed, shallowRef, onBeforeUnmount} from 'vue';
 import OperationDialog from '../../components/OperationDialog.vue';
 import type {Operation} from '../../components/OperationDialog.vue';
-import LimitsDialog from '../components/LimitsDialog.vue';
 import {notify} from '../../components/notifications.ts';
 import type {AdminApi} from '../api.ts';
 import {AdminStore} from '../store.ts';
-import type {ManagedQuota} from '../protocol.ts';
 
 const props = defineProps<{
     api: AdminApi;
     section: 'users' | 'invites' | 'resources';
 }>();
-const operation = shallowRef<Operation | null>(null), quota = shallowRef<{
-        title: string;
-        value: ManagedQuota;
-    } | null>(null);
+const operation = shallowRef<Operation | null>(null);
 const store = new AdminStore(props.api);
 const s = shallowRef(store);
 watch(() => s.value.loading || s.value.writing ? '' : s.value.notice, message => {
@@ -39,28 +35,14 @@ function confirm(title: string, message: string, label: string, action: () => Pr
     operation.value = {title, message, label, action};
 }
 
-function editQuota(title: string, value: ManagedQuota) {
-    quota.value = {title, value};
-}
-const context = {s, signal: controller.signal, confirm, editQuota, isAlive: () => alive};
-
-async function saveQuota(values: string[]) {
-    const before = quota.value!.value;
-    await s.value.run(() => s.value.api.setQuota(before, values[0]!, values[1]!), '配额上限已更新。');
-    quota.value = null;
-}
+const context = {s, signal: controller.signal, confirm, isAlive: () => alive};
 </script>
 <template>
   <div class="admin" :aria-busy="busy">
-    <p v-if="busy">{{ s.writing ? '正在处理，请勿重复提交。' : '正在读取…' }}</p>
+    <ElButton v-if="s.error" @click="store.refresh()">重试</ElButton>
     <slot v-if="section==='invites'" name="invites" :context="context"/>
-    <template v-else-if="!busy && !s.error">
-      <slot v-if="section==='users'" name="users" :context="context"/>
-      <slot v-else-if="s.quota && s.storage" name="resources" :context="context" :quota="s.quota" :storage="s.storage"/>
-    </template>
+    <slot v-else-if="section==='users'" name="users" :context="context"/>
+    <slot v-else-if="!s.error" name="resources" :context="context" :quota="s.quota" :overview="s.overview"/>
     <OperationDialog v-if="operation" :operation="operation" @close="operation=null"/>
-    <LimitsDialog v-if="quota" :title="quota.title" :quota="quota.value.quota"
-                  :fields="[['字节上限',quota.value.quota.limit.bytes],['节点上限',quota.value.quota.limit.nodes]]"
-                  :save="saveQuota" @close="quota=null"/>
   </div>
 </template>

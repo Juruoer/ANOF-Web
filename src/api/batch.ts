@@ -1,3 +1,4 @@
+import {batchNotice, type BatchResult} from './batchNotice.ts';
 import type {ApiClient} from './client.ts';
 import {id, invalid, keys, object} from './decode.ts';
 import {ApiError, describeFailure} from './errors.ts';
@@ -12,13 +13,16 @@ export function validateSelection<T extends {id: string}>(items: readonly T[], p
 
 // The wire decoder has already verified the IDs, count and order of all receipts.
 export async function selectionReport<T extends {id: string}>(
-    rows: readonly T[], name: (row: T) => string, skipped: ReadonlyMap<string, string>,
+    action: string, rows: readonly T[], name: (row: T) => string, skipped: ReadonlyMap<string, string>,
     send: (eligible: T[]) => Promise<readonly Receipt[]>, inspect: (row: T) => Promise<string>, signal: AbortSignal
 ): Promise<string> {
     signal.throwIfAborted();
     const eligible = rows.filter(row => !skipped.has(row.id));
-    const messages = new Map(skipped);
-    const labels = rows.map(name);
+    const results: BatchResult[] = [];
+    for (const row of rows) {
+        const reason = skipped.get(row.id);
+        if (reason !== undefined) results.push({outcome: 'SKIPPED', name: name(row), reason});
+    }
     let receipts: readonly Receipt[] = [];
     if (eligible.length) {
         try {
@@ -27,8 +31,9 @@ export async function selectionReport<T extends {id: string}>(
             if (error instanceof ApiError && error.kind === 'unknown') {
                 receipts = eligible.map(row => ({id: row.id, outcome: 'UNKNOWN', code: 'COMMIT_OUTCOME_UNKNOWN'}));
             } else {
-                const prefix = error instanceof ApiError && error.kind === 'rejected' ? '整批被拒绝：' : '未发送：';
-                for (const row of eligible) messages.set(row.id, prefix + describeFailure(error));
+                const outcome = error instanceof ApiError && error.kind === 'rejected' ? 'REJECTED' : 'NOT_SENT';
+                const reason = describeFailure(error);
+                results.push(...eligible.map((): BatchResult => ({outcome, reason})));
             }
         }
     }
@@ -36,9 +41,9 @@ export async function selectionReport<T extends {id: string}>(
         signal.throwIfAborted();
         let message: string;
         switch (receipt.outcome) {
-            case 'SUCCEEDED': message = '操作已确认。'; break;
+            case 'SUCCEEDED': results.push({outcome: receipt.outcome}); continue;
             case 'REJECTED':
-                message = `已拒绝（${receipt.code}）：${describeFailure(new ApiError('rejected', 0, receipt.code))}`;
+                message = describeFailure(new ApiError('rejected', 0, receipt.code));
                 break;
             case 'NOT_EXECUTED': message = `未执行：${stopReasons[receipt.code] ?? receipt.code}。`; break;
             case 'UNKNOWN':
@@ -49,14 +54,10 @@ export async function selectionReport<T extends {id: string}>(
                 }
                 break;
         }
-        messages.set(receipt.id, message);
+        results.push({outcome: receipt.outcome, name: name(eligible[index]!), reason: message});
     }
     signal.throwIfAborted();
-    return rows.map((row, i) => {
-        const label = labels[i]!;
-        const display = labels.indexOf(label) === labels.lastIndexOf(label) ? label : `${label}（${row.id}）`;
-        return `${display}：${messages.get(row.id)}`;
-    }).join('\n');
+    return batchNotice(action, results);
 }
 
 const rejectedCodes = new Set([

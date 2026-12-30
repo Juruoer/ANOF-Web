@@ -39,19 +39,25 @@ function overrides(value: unknown): Rates {
     return {upload_kib_s: rate(raw.upload_kib_s), download_kib_s: rate(raw.download_kib_s)};
 }
 
-export function rates(v: unknown, h: Headers, instance: string, user?: string) {
+export function rateValues(v: unknown, user?: string) {
     const raw = object(v);
     keys(raw, user ? ['user_id', 'default', 'override', 'effective'] : ['configured', 'override', 'effective']);
     if (user && raw.user_id !== user) invalid();
-    const prefix = user ? ['ur', id(instance), id(user)] : ['rd', id(instance)];
-    const tag = tagParts(h, prefix.join('.'), user ? 4 : 3);
     const base = ratePair(user ? raw.default : raw.configured);
     const override = overrides(raw.override), effective = ratePair(raw.effective);
+    for (const key of ['upload_kib_s', 'download_kib_s'] as const)
+        if (effective[key] !== (override[key] ?? base[key])) invalid();
+    return {base, override, effective};
+}
+
+export function rates(v: unknown, h: Headers, instance: string, user?: string) {
+    const {base, override, effective} = rateValues(v, user);
+    const prefix = user ? ['ur', id(instance), id(user)] : ['rd', id(instance)];
+    const tag = tagParts(h, prefix.join('.'), user ? 4 : 3);
     // Account tags include startup rates, while the body contains the online defaults.
     for (const [key, field] of [['upload_kib_s', tag.up], ['download_kib_s', tag.down]] as const) {
         decimal(field, 1048576n);
         if (!user && field !== String(base[key])) invalid();
-        if (effective[key] !== (override[key] ?? base[key])) invalid();
     }
     return {etag: tag.etag, base, override, effective};
 }
