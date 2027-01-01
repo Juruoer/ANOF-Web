@@ -87,6 +87,7 @@ const budget = computed(() => {
         '元数据采样时间': overview ? dateText(overview.sampledAt) : undefined
       }"/>
       <h3>当前传输</h3>
+      <p>当前下载并发已包含预览请求和匿名访客的请求。</p>
       <ResourceFacts :facts="{
         '当前上传并发': usage?.uploads, '当前下载并发': usage?.downloads,
         '其中匿名下载': usage?.anonymous, '传输采样时间': usage && dateText(usage.sampledAt)
@@ -113,6 +114,7 @@ const budget = computed(() => {
     </ElTabPane>
     <ElTabPane label="传输管理" name="transfer" lazy>
       <h3>速率与并发</h3>
+      <p>下载和预览共用下载并发与速率。登录访客使用账户额度，匿名访客共享匿名下载池，两者都受实例上限约束。</p>
       <ResourceFacts :facts="{
         '实例上传总速率': transfer && rateText(transfer.max_upload_rate_kib_s_total),
         '实例下载总速率': transfer && rateText(transfer.max_download_rate_kib_s_total),

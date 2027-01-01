@@ -47,6 +47,8 @@ test('invitation registration requires separate login; password revokes session'
   await expect(notice(page, '已确认登出。')).toHaveText('已确认登出。');
   const clear = await (await logout).headerValue('set-cookie');
   expect(Boolean(clear?.includes('__Host-anof_session=;') && clear.includes('Max-Age=0'))).toBe(true);
+  const beforeRegistration=(await context.cookies()).find(c=>c.name==='__Host-anof_session');
+  const registration=page.waitForResponse(r=>r.url().endsWith('/api/v1/auth/register')&&r.request().method()==='POST');
   await page.getByRole('link', { name: '前往注册' }).click();
   await expect(page.getByRole('heading', { name: '注册' })).toBeVisible();
   await page.getByLabel('登录名', { exact: true }).fill('member_one');
@@ -56,7 +58,16 @@ test('invitation registration requires separate login; password revokes session'
   await page.getByLabel('确认密码', { exact: true }).fill(password);
   await page.getByRole('button', { name: '注册', exact: true }).click();
   await expect(notice(page, '注册成功')).toContainText('注册成功');
-  await expect.poll(async () => (await context.cookies()).some(cookie => cookie.name === '__Host-anof_session'), { timeout: 5000 }).toBe(false);
+  const issued=Boolean((await (await registration).headerValue('set-cookie'))?.match(/__Host-anof_session=[^;]/));
+  expect(issued).toBe(false);
+  try {
+    await expect.poll(async () => (await context.cookies()).some(cookie => cookie.name === '__Host-anof_session'), { timeout: 5000 }).toBe(false);
+  } catch(error) {
+    const current=(await context.cookies()).find(c=>c.name==='__Host-anof_session');
+    test.info().annotations.push({type:'safe-failure',description:'Registration cookie: present before='+Boolean(beforeRegistration)+
+      '; present after='+Boolean(current)+'; empty='+(current?.value==='')+'; issued='+issued});
+    throw error;
+  }
   await login(page, site.origin, 'member_one', password);
   const oldSession = (await context.cookies()).find(c => c.name === '__Host-anof_session');
   site.secrets.push(oldSession.value);

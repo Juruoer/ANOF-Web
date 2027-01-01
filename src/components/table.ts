@@ -51,7 +51,8 @@ export interface TableOptions<T extends { id: string }> {
     onSort?: (sort: Sort) => void;
     pagination?: TablePagination;
     actions?: (row: T) => RowAction[];
-    bulk?: { label: string; run: (rows: T[]) => void }[];
+    actionsWidth?: number;
+    bulk?: { label: string; allowGuest?: boolean; run: (rows: T[]) => void }[];
 }
 
 export const dateText = (value: string | null | undefined) => value ? new Date(value).toLocaleString('zh-CN', {hour12: false}) : '—';

@@ -1,5 +1,5 @@
 import {ApiError} from './errors.ts';
-import {id, invalid, object, text} from './decode.ts';
+import {id, invalid, keys, maskedSharerName, object, text} from './decode.ts';
 
 export const MAX_RESPONSE_BYTES = 512 * 1024;
 export type Decoder<T> = (value: unknown, headers: Headers, status: number) => T;
@@ -174,6 +174,13 @@ export class ApiClient {
                 text(error.message, 4096);
                 id(error.request_id);
                 const details = object(error.details);
+                let sharerMaskedName: string | undefined;
+                if (method === 'POST' && path.endsWith('/access') && response.status === 403 && code === 'SHARE_PASSWORD_REQUIRED') {
+                    keys(raw, ['error']);
+                    keys(error, ['code', 'message', 'request_id', 'details']);
+                    keys(details, ['sharer_masked_name']);
+                    sharerMaskedName = maskedSharerName(details.sharer_masked_name);
+                }
                 const reason = code === 'UPLOAD_LIMIT_REACHED' && typeof details.reason === 'string' &&
                     ['USER_ACTIVE', 'INSTANCE_ACTIVE', 'USER_RECORDS', 'INSTANCE_RECORDS'].includes(details.reason)
                     ? details.reason : '';
@@ -181,7 +188,7 @@ export class ApiClient {
                 if (epoch !== this.#epoch) throw new ApiError(writing ? 'unknown' : 'stale');
                 controller.signal.throwIfAborted();
                 if (response.status === 401 && code === 'UNAUTHENTICATED' && options.identity !== false && epoch === this.#epoch) this.onUnauthenticated();
-                throw new ApiError(writing && (response.status >= 500 || code === 'COMMIT_OUTCOME_UNKNOWN') ? 'unknown' : 'rejected', response.status, code, reason);
+                throw new ApiError(writing && (response.status >= 500 || code === 'COMMIT_OUTCOME_UNKNOWN') ? 'unknown' : 'rejected', response.status, code, reason, sharerMaskedName);
             }
             if (!(typeof options.status === 'number' ? [options.status] : options.status).includes(response.status)) return invalid();
             const value: unknown = response.status === 204 || method === 'HEAD' ? undefined : await readJson(response, controller.signal, options.responseLimit);

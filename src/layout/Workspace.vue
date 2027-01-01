@@ -105,12 +105,14 @@ function guard(event: Event) {
         <LoginView v-if="route==='login'" :store="app.identity"/>
         <RegisterView v-else-if="route==='register'" :store="app.identity"/>
         <FilesView v-else-if="(route==='private/files' || route==='public/files') && files && app.upload"
-                   :context="files" :transfers="app.upload" :blocked="app.blocked"/>
+                   :context="files" :transfers="app.upload" :blocked="app.blocked"
+                   :verification-failed="app.state.verification==='failed'"/>
         <TrashView v-else-if="(route==='private/trash' || route==='public/trash') && files" :context="files"/>
         <SharesView v-else-if="route==='shares' && app.drive" ref="currentView"
                     :client="app.drive.client" :blocked="app.blocked"/>
         <UploadHistoryView v-else-if="route==='transfers' && app.drive && app.upload" ref="currentView"
-                           :drive="app.drive" :store="app.upload"/>
+                           :drive="app.drive" :store="app.upload" :blocked="app.blocked"
+                           :verification-failed="app.state.verification==='failed'"/>
         <UploadView v-else-if="route==='upload' && app.drive && app.upload" ref="currentView"
                     :drive="app.drive" :store="app.upload"/>
         <ProfileView ref="currentView" v-else-if="route==='account'" :store="app.identity"/>

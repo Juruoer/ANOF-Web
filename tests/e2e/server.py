@@ -126,7 +126,7 @@ def serve(args):
     # 后端只使用自身构建时链接配置，不继承浏览器私有动态库设置。
     os.environ.pop('LD_LIBRARY_PATH', None)
     os.environ.pop('ALSA_CONFIG_PATH', None)
-    require(run_command([args.anof, '--version']).strip() == b'ANOF 0.3.1', 'expected ANOF 0.3.1')
+    require(run_command([args.anof, '--version']).strip() == b'ANOF 0.3.2', 'expected ANOF 0.3.2')
     mode = os.environ.get('ANOF_TEST_CONTENT', 'plain')
     require(mode in ('plain', 'encrypted'), 'invalid fixture content mode')
     # ANOF disallows writable ancestors such as /tmp for the external content key.
@@ -227,7 +227,7 @@ extendedKeyUsage = serverAuth
                 proxy_set_header Host localhost:{public_port}; proxy_set_header Connection close;
                 proxy_set_header X-Forwarded-For $remote_addr; proxy_set_header X-Forwarded-Proto https;
                 {forwarded}'''
-            csp = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; connect-src 'self'; worker-src 'self'; font-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'"
+            csp = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob:; media-src 'self'; connect-src 'self'; worker-src 'self'; font-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'"
             conf = base / 'nginx.conf'
             conf.write_text(f'''daemon off; master_process off;
                 pid {base}/nginx.pid; error_log {base}/nginx-error.log warn;

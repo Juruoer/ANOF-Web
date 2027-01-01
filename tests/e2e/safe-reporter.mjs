@@ -6,6 +6,12 @@ export default class SafeReporter {
     this.results.push({ project: test.parent.project().name, title: test.title, status: result.status, retry: result.retry });
     console.log(`${test.parent.project().name}: ${test.title}: ${result.status}`);
     for (const annotation of test.annotations) if (annotation.type === 'safe-failure') console.log(annotation.description);
+    for (const {type,description} of test.annotations) {
+      if (type==='preview-sample' && /^Range requests=\d+ overlap=(true|false) seek rejected=(true|false)$/u.test(description)) {
+        this.results.at(-1).sample=description;
+        console.log(description);
+      }
+    }
     for (const error of result.errors) {
       if ((error.message ?? '').startsWith('Error: UI diagnostic:')) console.log(error.message);
       if (/^Error: Fixture (startup|shutdown failed): Browser fixture failed: [A-Za-z0-9 :]+\s*$/u.test(error.message ?? '')) console.log(error.message.trim());

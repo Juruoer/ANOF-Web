@@ -38,6 +38,9 @@ export const webConfig = defineConfig({
     root,
     base: '/',
     publicDir: false,
+    worker: {format: 'es'},
+    // Discover lazy grammars before the first preview opens in development.
+    optimizeDeps: {entries: ['index.html', 'src/preview/format.worker.ts']},
     envDir: false,
     appType: 'mpa',
     plugins: [vue(), {

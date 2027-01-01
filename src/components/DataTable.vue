@@ -15,13 +15,13 @@ const {options, loading, refreshing, skeletonRows = 5} = defineProps<{
     refreshing?: boolean;
     skeletonRows?: number;
 }>();
-const slots = defineSlots<{actions?: (props: {row: T}) => unknown}>();
+const slots = defineSlots<{name?: (props: {row: T}) => unknown; actions?: (props: {row: T}) => unknown}>();
 const table = shallowRef<TableInstance>();
 const locked = computed(() => !!(loading || refreshing));
 const widths = computed(() => [
     ...(options.bulk?.length ? ['48px'] : []),
     ...options.columns.map(column => column.width ? column.width + 'px' : 'minmax(80px, 1fr)'),
-    ...(options.actions || slots.actions ? ['180px'] : [])
+    ...(options.actions || slots.actions ? [(options.actionsWidth ?? 180) + 'px'] : [])
 ]);
 const selected = shallowRef<T[]>([]);
 watch(locked, busy => {
@@ -35,10 +35,21 @@ watch(() => options.rows, rows => {
     select(selected.value);
 });
 
+function deselect(ids: ReadonlySet<string>) {
+    for (const row of selected.value) {
+        if (ids.has(row.id)) table.value?.toggleRowSelection(row, false);
+    }
+}
+defineExpose({deselect});
+
 function bulk(action: {
+    allowGuest?: boolean;
     run: (rows: T[]) => void;
 }) {
-    if (!locked.value && selected.value.length) protectedAction(() => action.run([...selected.value]));
+    if (locked.value || !selected.value.length) return;
+    const run = () => action.run([...selected.value]);
+    if (action.allowGuest) run();
+    else protectedAction(run);
 }
 
 const defaultSort = computed(() => options.sort ? {
@@ -87,9 +98,12 @@ function sort({prop, order}: {
       <ElTableColumn v-for="column in options.columns" :key="column.key" :prop="column.key" :label="column.label"
                      :sortable="column.sortable?'custom':false" :sort-orders="['ascending','descending']"
                      v-bind="column.width?{width:column.width}:{}" show-overflow-tooltip>
-        <template #default="{row}">{{ column.value(row) }}</template>
+        <template #default="{row}">
+          <slot v-if="column.key==='name' && slots.name" name="name" :row="row"/>
+          <template v-else>{{ column.value(row) }}</template>
+        </template>
       </ElTableColumn>
-      <ElTableColumn v-if="options.actions || slots.actions" label="操作" :width="180">
+      <ElTableColumn v-if="options.actions || slots.actions" label="操作" :width="options.actionsWidth ?? 180">
         <template #default="{row}">
           <slot name="actions" :row="row">
             <RowActions v-if="options.actions" :locked="locked" :actions="options.actions(row)"/>

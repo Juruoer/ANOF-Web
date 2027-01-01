@@ -48,7 +48,10 @@ export function useAppSession(initial: SharedEntry | null) {
         }
         if (blocked.value) transfers.pause();
         upload.value = next.user ? transfers.get(next.user) : null;
-        if (guest.value) return;
+        if (guest.value) {
+            quotaKey = '';
+            return;
+        }
         if (next.notice && (next.notice !== previous.notice || next.epoch !== previous.epoch)) {
             if (next.verification === 'failed' || next.notice === INVALID_CREDENTIALS || next.notice === ACCOUNT_DISABLED) notify(next.notice, 'error');
             else if (next.notice === '显示名称已更新。') notify(next.notice, 'success');
@@ -106,10 +109,10 @@ export function useAppSession(initial: SharedEntry | null) {
     }, options);
     window.addEventListener('pagehide', () => identity.suspend(), options);
     window.addEventListener('pageshow', event => {
-        if (event.persisted) void identity.refreshAutomatically();
+        if (event.persisted && !guest.value) void identity.refreshAutomatically();
     }, options);
     document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible') void identity.refreshAutomatically();
+        if (!guest.value && document.visibilityState === 'visible') void identity.refreshAutomatically();
     }, options);
     onScopeDispose(() => {
         events.abort();

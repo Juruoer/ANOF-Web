@@ -13,7 +13,8 @@ export function notify(message: string, type: NoticeKind = 'info', persistent = 
         showClose: !persistent,
         customClass: 'anof-notification',
         position: 'top-right',
-        offset: Math.max(0, document.querySelector('.topbar')?.getBoundingClientRect().bottom ?? 0),
+        // A long list can scroll the topbar off screen before a full-screen preview opens.
+        offset: document.querySelector<HTMLElement>('.topbar')?.offsetHeight ?? 60,
         onClose: () => {
             const index = active.indexOf(notification);
             if (index >= 0) active.splice(index, 1);

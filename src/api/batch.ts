@@ -81,13 +81,14 @@ export function postBatch<K extends string, T extends object>(
     client: ApiClient, path: string, targetKey: K, items: ReadonlyArray<Record<K, string>>,
     success: (row: Record<string, unknown>, target: string, index: number) => T,
     fields: {parent_id?: string; current_password?: string} = {},
-    allowedRejections: ReadonlySet<string> = rejectedCodes
+    allowedRejections: ReadonlySet<string> = rejectedCodes,
+    signal?: AbortSignal
 ) {
     if (!items.length || items.length > 100) throw new ApiError('local');
     const targets = items.map(item => id(item[targetKey]));
     if (new Set(targets).size !== targets.length) throw new ApiError('local');
     return client.request(path, {
-        method: 'POST', status: 200, responseLimit: 65536, body: {...fields, items},
+        method: 'POST', status: 200, responseLimit: 65536, ...(signal ? {signal} : {}), body: {...fields, items},
         decode: value => {
             const reply = object(value);
             keys(reply, ['items']);

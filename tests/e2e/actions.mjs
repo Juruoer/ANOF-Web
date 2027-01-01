@@ -1,6 +1,16 @@
 import {expect,test} from './fixture.mjs';
 export async function rowAction(page,row,label) {
- await expect(row).toBeVisible();
+ try {await expect(row).toBeVisible();} catch (error) {
+   const state=await page.evaluate(()=>({
+     table:document.querySelectorAll('.el-table__body-wrapper tr').length,
+     dialogs:document.querySelectorAll('[role=dialog]').length,
+     gated:!!document.querySelector('.workspace-content[aria-busy=true]'),
+     authenticated:!!document.querySelector('.sidebar'),
+     history:!!document.querySelector('.transfers')
+   }));
+   test.info().annotations.push({type:'safe-failure',description:'Table state: '+JSON.stringify(state)});
+   throw error;
+ }
  const primary=row.getByRole('button',{name:label,exact:true});
  if(await primary.isVisible()){try{await primary.click();}catch(error){test.info().annotations.push({type:'safe-failure',description:'Primary diagnostic: requested='+label+'; dialogs='+await page.getByRole('dialog').count()+'; enabled='+await primary.isEnabled()});throw error;}if(label.endsWith('配额'))await expect(page.getByRole('button',{name:'确认',exact:true})).toBeVisible();return;}
  await row.locator('.el-dropdown__caret-button').click();

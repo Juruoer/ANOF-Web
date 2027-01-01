@@ -8,9 +8,12 @@ import {createServer} from 'vite';
 
 let server;
 let origin;
+let cacheDir;
 
 before(async () => {
+    cacheDir = await mkdtemp(join(tmpdir(), 'anof-web-vite-'));
     server = await createServer({
+        cacheDir,
         server: {port: 0},
         logLevel: 'silent',
     });
@@ -20,6 +23,7 @@ before(async () => {
 
 after(async () => {
     await server?.close();
+    if (cacheDir) await rm(cacheDir, {recursive: true, force: true});
 });
 
 test('static server never substitutes HTML for API or health requests', {timeout: 10_000}, async () => {

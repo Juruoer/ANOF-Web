@@ -7,13 +7,16 @@ export class ApiError extends Error {
 
     readonly reason: string;
 
-    constructor(kind: FailureKind, status = 0, code = '', reason = '') {
+    readonly sharerMaskedName: string | undefined;
+
+    constructor(kind: FailureKind, status = 0, code = '', reason = '', sharerMaskedName?: string) {
         super(kind);
         this.name = 'ApiError';
         this.kind = kind;
         this.status = status;
         this.code = code;
         this.reason = reason;
+        this.sharerMaskedName = sharerMaskedName;
     }
 }
 

@@ -1,3 +1,4 @@
+import {publishFiles} from './preview-data.mjs';
 import {release} from 'node:os';
 import {readFile} from 'node:fs/promises';
 import {test,expect,login,notice} from './fixture.mjs';
@@ -13,6 +14,11 @@ async function request(page,path,method='GET',body,etag,status=200){
         ...(body?{'Content-Type':'application/json'}:{})},body:body?JSON.stringify(body):undefined});
     return {status:response.status,body:response.status===204?null:await response.json(),etag:response.headers.get('etag')};
   },{path,method,body,etag});
+  if(result.status!==status){
+    const resource=path.split('/')[0];
+    const group=['auth','admin','users','spaces','nodes','uploads','shares'].includes(resource)?resource:'other';
+    test.info().annotations.push({type:'safe-failure',description:`Access fixture: ${group} ${method}, expected=${status}, observed=${result.status}`});
+  }
   expect(result.status).toBe(status);
   return result;
 }
@@ -32,12 +38,10 @@ async function setup(page,site){
   return {space,directory,create};
 }
 async function upload(page,space){
+  const nodes=await publishFiles(page,space,{[name]:bytes});
   await page.getByRole('menuitem',{name:'文件管理',exact:true}).click();
-  await button(page,'上传到当前目录').click();
-  await page.getByLabel('选择上传文件').setInputFiles({name,mimeType:'text/plain',buffer:bytes});
-  await button(page.getByRole('dialog'),'确认').click();
   await expect(page.locator('.drive').getByText(name,{exact:true})).toBeVisible();
-  return (await request(page,'nodes/'+space.root_node_id+'/children')).body.items.find(r=>r.name===name).id;
+  return nodes[name];
 }
 // ANOF checks creation time on exchange and each child read. On the WSL test host
 // a rollback of almost 10 s was observed between these requests. Age only the fixture,
@@ -83,6 +87,7 @@ test('guest password retry, clean URL, reload, native file download and revoked 
   const member=await page.context().newPage();
   expect(await enter(member,link)).toBe(403);
   await expect(member.getByText('Administrator 已登录')).toBeVisible();
+  await expect(member.getByText('来自 A*** 的分享')).toBeVisible();
   await member.getByLabel('访问密码',{exact:true}).fill(password);
   await button(member,'访问分享').click();
   await expect(member.getByRole('heading',{name})).toBeVisible();
@@ -95,13 +100,18 @@ test('guest password retry, clean URL, reload, native file download and revoked 
   });
   expect(await enter(guest,link)).toBe(403);
   const input=guest.getByLabel('访问密码',{exact:true});
+  const source=guest.getByText('来自 A*** 的分享');
+  await expect(source).toBeVisible();
   await input.fill('wrong-pass');
   await button(guest,'访问分享').click();
   await expect(notice(guest,'访问密码错误')).toBeVisible();
+  await expect(source).toBeVisible();
   await input.fill(password);
   await button(guest,'访问分享').click();
   await expect(guest.getByText('匿名访问')).toBeVisible();
+  await expect(source).toBeVisible();
   await guest.reload();
+  await expect(source).toBeVisible();
   await expect(guest.getByRole('heading',{name})).toBeVisible();
   expect([me,exchanges]).toEqual([2,3]);
   await download(guest);
@@ -120,6 +130,7 @@ test('guest password retry, clean URL, reload, native file download and revoked 
   expect(await probe()).toEqual([404,404,404]);
   await button(guest,'下载').click();
   await expect(guest.locator('main').getByRole('alert')).toContainText('完整分享链接');
+  await expect(source).toHaveCount(0);
 });
 
 test('member and anonymous visitors keep separate scoped cookies across links, history and a server restart',async({page,site,context})=>{
@@ -131,7 +142,12 @@ test('member and anonymous visitors keep separate scoped cookies across links, h
   const visitor=await site.context(), guest=await visitor.newPage();
   expect(await enter(guest,first)).toBe(200);
   await expect(guest.getByText('First',{exact:true})).toBeVisible();
+  await expect(guest.getByText('来自 A*** 的分享')).toBeVisible();
+  const me=await request(page,'users/me');
+  await request(page,'users/me','PATCH',{display_name:'😀Owner'},me.etag);
   expect(await enter(guest,second)).toBe(200);
+  await expect(guest.getByText('来自 😀*** 的分享')).toBeVisible();
+  await expect(guest.getByText('来自 A*** 的分享')).toHaveCount(0);
   await expect(guest.getByText('Second',{exact:true})).toBeVisible();
   const cookies=(await visitor.cookies()).filter(c=>c.name==='__Secure-anof_share');
   expect(cookies.length===2&&[first,second].every(link=>cookies.some(c=>c.path==='/api/v1/shared/'+link.id&&c.secure&&c.httpOnly&&c.sameSite==='Strict'))).toBe(true);
@@ -139,6 +155,7 @@ test('member and anonymous visitors keep separate scoped cookies across links, h
   await guest.goBack();
   await expect(guest.getByText('First',{exact:true})).toBeVisible();
   expect(guest.url()===first.clean).toBe(true);
+  await expect(guest.getByText('来自 😀*** 的分享')).toBeVisible();
   await site.restart();
   await guest.reload();
   await expect(guest.locator('main').getByRole('alert')).toContainText('完整分享链接');
@@ -232,4 +249,236 @@ test('guest navigation leaves an ongoing upload intact and cannot restore an unc
   await expect(button(page,'重新核对身份')).toBeVisible();
   await expect(page.locator('.drive')).toHaveCount(0);
   expect(reads).toBe(0);
+});
+
+const saveLabel='保存到我的云盘';
+const saveTop=page=>button(page.locator('.path'),saveLabel);
+const saveBatch=page=>button(page.locator('.selection-toolbar'),saveLabel);
+const sharedRow=(page,label)=>page.locator('.el-table__body-wrapper tr').filter({has:page.getByText(label,{exact:true})});
+async function confirmSave(page,target){
+  const dialog=page.getByRole('dialog',{name:saveLabel});
+  await expect(dialog.getByRole('navigation',{name:'当前目标路径'})).toContainText('个人空间');
+  await expect(dialog.getByText('公共空间')).toHaveCount(0);
+  if(target) await button(dialog,target).click();
+  await button(dialog,'确认').click();
+  await expect(dialog).toHaveCount(0);
+}
+async function children(page,parent){
+  return (await request(page,'nodes/'+parent+'/children?limit=100')).body;
+}
+
+test('share save after login in another tab keeps the current subtree and guest download skips directories',async({page,site})=>{
+  const {space,directory,create}=await setup(page,site);
+  const node=await upload(page,space);
+  const folder=await directory('Container'),child=await directory('Branch',folder);
+  await directory('Empty',child);
+  const item='nodes/'+node;
+  await request(page,item,'PATCH',{name,parent_id:child},(await request(page,item)).etag);
+  const link=await create(folder,true);
+  const visitor=await site.context(),guest=await visitor.newPage();
+  let posts=0,exchanges=0;
+  guest.on('request',r=>{
+    if(r.url().endsWith('/save'))posts++;
+    if(r.url().endsWith('/access'))exchanges++;
+  });
+  expect(await enter(guest,link)).toBe(403);
+  await guest.getByLabel('访问密码',{exact:true}).fill(password);
+  await button(guest,'访问分享').click();
+  await button(guest,'打开目录').click();
+  await sharedRow(guest,'Empty').getByRole('checkbox').check();
+  await button(guest,'下载所选文件').click();
+  await expect(notice(guest,'没有可下载的文件')).toBeVisible();
+  await sharedRow(guest,name).getByRole('checkbox').check();
+  await button(guest,'下载所选文件').click();
+  const download=guest.waitForEvent('download');
+  await button(guest,'确认下载').click();
+  const file=await download;
+  expect((await readFile(await file.path())).equals(bytes)).toBe(true);
+  await file.delete();
+  await saveBatch(guest).click();
+  const opened=visitor.waitForEvent('page');
+  await button(guest,'前往登录').click();
+  const tab=await opened;
+  await tab.waitForURL(site.origin+'/#/login');
+  await login(tab,site.origin);
+  // Controlled return to the share tab; real desktop tab switching is a manual check.
+  await guest.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+  await expect(guest.getByText('Administrator 已登录')).toBeVisible();
+  await expect(sharedRow(guest,name)).toBeVisible();
+  expect([posts,exchanges]).toEqual([0,2]);
+  await saveTop(guest).click();
+  await confirmSave(guest);
+  await expect(notice(guest,'保存到我的云盘：成功 1 项')).toBeVisible();
+  expect(posts).toBe(1);
+  const copy=(await children(tab,space.root_node_id)).items.find(n=>n.name==='Branch');
+  expect(copy.id).not.toBe(child);
+  await request(page,'shares/'+link.id+'/revoke','POST',undefined,undefined,204);
+  const copied=(await children(tab,copy.id)).items;
+  expect(copied.map(n=>n.name).sort()).toEqual(['Empty',name]);
+  expect((await children(tab,copied.find(n=>n.name==='Empty').id)).items).toHaveLength(0);
+});
+
+test('share save keeps rejected selections and reconciles a dropped real response without replay',async({page,site,context})=>{
+  const {directory,create}=await setup(page,site);
+  const folder=await directory('Source'),target=await directory('Target');
+  await directory('Existing',folder);
+  await directory('New',folder);
+  await directory('Existing',target);
+  const link=await create(folder);
+  const member=await context.newPage();
+  // Let the browser use its own private CA and Cookies, then discard the committed reply.
+  await member.addInitScript(()=>{
+    const original=window.fetch;
+    window.fetch=async(...args)=>{
+      const response=await original(...args);
+      if(window.dropSave && response.url.endsWith('/save') && response.status===200) {
+        await response.arrayBuffer();
+        throw new TypeError('Dropped save receipt');
+      }
+      return response;
+    };
+  });
+  expect(await enter(member,link)).toBe(200);
+  for(const label of ['Existing','New']) await sharedRow(member,label).getByRole('checkbox').check();
+  await saveBatch(member).click();
+  await confirmSave(member,'Target');
+  await expect(notice(member,'成功 1 项，拒绝 1 项')).toContainText('同名');
+  await expect(sharedRow(member,'New').getByRole('checkbox')).not.toBeChecked();
+  await expect(sharedRow(member,'Existing').getByRole('checkbox')).toBeChecked();
+  const other=await directory('Other');
+  let posts=0,reads=0;
+  await member.evaluate(()=>{window.dropSave=true;});
+  member.on('request',r=>{
+    if(r.url().endsWith('/save'))posts++;
+    if(posts&&r.url().includes('/nodes/'+other+'/children'))reads++;
+  });
+  await button(sharedRow(member,'Existing'),saveLabel).click();
+  await confirmSave(member,'Other');
+  await expect(notice(member,'保存结果未知')).toBeVisible();
+  expect((await children(page,other)).items.map(n=>n.name)).toEqual(['Existing']);
+  expect([posts,reads]).toEqual([1,1]);
+});
+
+test('share save copies a full paginated directory without enumerating its later pages',async({page,site,context})=>{
+  const {space,directory,create}=await setup(page,site);
+  const path='admin/spaces/'+space.id+'/quota';
+  await request(page,path,'PUT',{limit:{bytes:'1048576',nodes:'300'}},(await request(page,path)).etag);
+  const folder=await directory('Full'),target=await directory('Copies');
+  for(let i=0;i<101;i++) await directory('entry-'+i,folder);
+  const link=await create(folder);
+  const member=await context.newPage();
+  expect(await enter(member,link)).toBe(200);
+  await expect(member.locator('.el-table__body-wrapper tr')).toHaveCount(100);
+  await saveTop(member).click();
+  await confirmSave(member,'Copies');
+  await expect(notice(member,'保存到我的云盘：成功 1 项')).toBeVisible();
+  const copy=(await children(page,target)).items[0];
+  const first=await children(page,copy.id);
+  expect(first.items).toHaveLength(100);
+  const second=await request(page,'nodes/'+copy.id+'/children?limit=100&cursor='+encodeURIComponent(first.next_cursor));
+  expect(second.body.items).toHaveLength(1);
+});
+
+test('share save discards the old personal destination after an account change on a single file',async({page,site,context})=>{
+  const {space,directory,create}=await setup(page,site);
+  const node=await upload(page,space);
+  await directory('OldDestination');
+  const token=(await request(page,'admin/invites','POST',{},undefined,201)).body.token;
+  site.secrets.push(token,password);
+  await request(page,'auth/register','POST',{invite_token:token,login:'recipient',display_name:'Recipient',
+    password,credential_mode:'cookie'},undefined,201);
+  const link=await create(node);
+  const member=await context.newPage();
+  expect(await enter(member,link)).toBe(200);
+  await button(member,saveLabel).click();
+  const dialog=member.getByRole('dialog',{name:saveLabel});
+  await button(dialog,'OldDestination').click();
+  await expect(dialog.getByRole('navigation',{name:'当前目标路径'})).toContainText('OldDestination');
+  await request(page,'auth/session','DELETE',undefined,undefined,204);
+  await request(page,'auth/sessions','POST',{login:'recipient',password,credential_mode:'cookie'},undefined,201);
+  await member.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+  await expect(member.getByText('Recipient 已登录')).toBeVisible();
+  await expect(dialog).toHaveCount(0);
+  await button(member,saveLabel).click();
+  await confirmSave(member);
+  await expect(notice(member,'保存到我的云盘：成功 1 项')).toBeVisible();
+  const own=(await request(member,'spaces')).body.items.find(s=>s.kind==='private');
+  expect((await children(member,own.root_node_id)).items.map(n=>n.name)).toEqual([name]);
+});
+
+test('preview single shared text requires a click, disables navigation and offers guest save',async({page,site})=>{
+  const {space,create}=await setup(page,site);
+  const node=await upload(page,space);
+  const link=await create(node);
+  const guest=await (await site.context()).newPage();
+  const observed=[];
+  guest.on('request',r=>{if(r.url().endsWith('/preview'))observed.push([r.method(),new URL(r.url()).pathname]);});
+  expect(await enter(guest,link)).toBe(200);
+  await expect(guest.getByRole('heading',{name})).toBeVisible();
+  expect(observed).toEqual([]);
+  await button(guest,name).click();
+  const dialog=guest.locator('.preview-dialog');
+  await expect(dialog.locator('pre')).toHaveText(bytes.toString());
+  const path='/api/v1/shared/'+link.id+'/nodes/'+node+'/preview';
+  expect(observed).toEqual([['HEAD',path],['GET',path]]);
+  for(const label of ['上一项','下一项']) await expect(button(dialog,label)).toBeDisabled();
+  await button(dialog,'更多操作').click();
+  await guest.getByRole('menuitem',{name:saveLabel}).click();
+  await expect(guest.getByText('请先登录账户。')).toBeVisible();
+  await button(guest,'取消').click();
+  await expect(dialog.locator('pre')).toBeVisible();
+  await button(dialog,'返回').click();
+  await expect(dialog).toHaveCount(0);
+});
+
+test('preview crosses real search pages in server order and restores the final table page',async({page,site})=>{
+  const {space,directory}=await setup(page,site);
+  const path='admin/spaces/'+space.id+'/quota';
+  await request(page,path,'PUT',{limit:{bytes:'1048576',nodes:'300'}},(await request(page,path)).etag);
+  for(let i=0;i<99;i++) await directory('preview-a'+i);
+  await page.getByRole('menuitem',{name:'文件管理',exact:true}).click();
+  await button(page,'上传到当前目录').click();
+  await page.getByLabel('选择上传文件').setInputFiles(['b','c'].map(n=>({
+    name:'preview-'+n+'.txt',mimeType:'text/plain',buffer:Buffer.from(n)
+  })));
+  await button(page.getByRole('dialog'),'确认').click();
+  await page.evaluate(()=>window.scrollTo(0,document.documentElement.scrollHeight));
+  await expect.poll(async()=>(await request(page,'uploads?limit=100')).body.items.filter(t=>t.state==='COMPLETED').length).toBe(2);
+  const published=notice(page,'上传完成');
+  await expect(published).toBeVisible();
+  expect(await published.evaluate(el=>{
+    const banner=el.closest('.anof-notification');
+    return banner.getBoundingClientRect().top>=document.querySelector('.topbar').offsetHeight;
+  })).toBe(true);
+  const query=page.getByLabel('按名称搜索所选空间');
+  await query.fill('preview-');
+  await query.press('Enter');
+  await expect(page.getByText('搜索结果：preview-')).toBeVisible();
+  const drive=page.locator('.drive'),dialog=page.locator('.preview-dialog');
+  const statuses=[];
+  page.on('response',r=>{if(r.url().includes('/search?')) statuses.push(r.status());});
+  await button(drive,'preview-b.txt').click();
+  await expect(dialog.locator('pre')).toHaveText('b');
+  for(const [label,content] of [['下一项','c'],['上一项','b'],['下一项','c']]){
+    const target=button(dialog,label);
+    try {
+      await target.click();
+      await expect(dialog.locator('pre')).toHaveText(content);
+    } catch(error) {
+      const shown=await dialog.isVisible();
+      const enabled=shown && await target.isEnabled();
+      const failed=await button(dialog,'重新读取相邻文件').isVisible();
+      const hit=shown && await target.evaluate(el=>{
+        const r=el.getBoundingClientRect(), other=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
+        return el.contains(other)?'button':other?.closest('.el-notification')?'notice':'other';
+      });
+      test.info().annotations.push({type:'safe-failure',description:`Preview navigation: shown=${shown} enabled=${enabled} failed=${failed} hit=${hit} status=${statuses.join(',')}`});
+      throw error;
+    }
+  }
+  await button(dialog,'返回').click();
+  await expect(button(drive,'preview-c.txt')).toBeVisible();
+  await expect(button(drive,'下一页')).toBeDisabled();
+  await button(drive,'上一页').click();
+  await expect(button(drive,'preview-b.txt')).toBeVisible();
 });

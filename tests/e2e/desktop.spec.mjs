@@ -90,7 +90,7 @@ test('desktop long filenames support keyboard selection, explicit batch move and
  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
  await page.screenshot({animations:'disabled',path:info.outputPath('long-name.png')});
  await drive.getByRole('button',{name:'移动所选项',exact:true}).click();await drive.getByRole('button',{name:'目标：个人空间'}).click();
- await drive.getByRole('button',{name:'Target',exact:true}).click();await expect(drive.getByRole('navigation',{name:'当前目标路径'})).toContainText('Target');
+ await drive.getByRole('dialog').getByRole('button',{name:'Target',exact:true}).click();await expect(drive.getByRole('navigation',{name:'当前目标路径'})).toContainText('Target');
  const moved=page.waitForResponse(r=>r.url().endsWith('/nodes/batch/move'));
  await drive.getByRole('button',{name:'移动到所选目录'}).click();
  expect((await (await moved).json()).items.map(i=>i.outcome)).toEqual(['SUCCEEDED']);
@@ -106,7 +106,9 @@ test('same-page retained file resumes after unknown PATCH and terminal history i
  await page.addInitScript(()=>{const original=fetch;let lost=false;window.fetch=async(...args)=>{const response=await original(...args);if(!lost&&args[1]?.method==='PATCH'){lost=true;await response.arrayBuffer();throw new TypeError('Controlled committed response loss');}return response;};});
  await login(page,site.origin);await page.getByRole('menuitem',{name:'文件管理',exact:true}).click();
  await page.getByRole('button',{name:'上传到当前目录'}).click();await page.getByLabel('选择上传文件').setInputFiles({name:'retained.txt',mimeType:'text/plain',buffer:Buffer.from('retained-data')});await page.getByRole('dialog',{name:'上传文件'}).getByRole('button',{name:'确认',exact:true}).click();
- await expect(page.locator('.upload-panel').getByRole('button',{name:'继续：retained.txt'})).toBeVisible();await page.getByRole('menuitem',{name:'上传管理',exact:true}).click();
+ await expect(page.getByRole('dialog',{name:'上传文件'})).toHaveCount(0);
+ await expect(page.locator('.upload-panel').getByRole('button',{name:'继续：retained.txt'})).toBeVisible();
+ await page.getByRole('menuitem',{name:'上传管理',exact:true}).click();
  await rowAction(page,page.locator('.transfers .el-table__body-wrapper tr').filter({hasText:'retained.txt'}),'继续上传');
  await expect(page.locator('.transfers .el-table__body-wrapper tr').filter({hasText:'retained.txt'})).toContainText('上传完成');await closeDialogs(page);expect(await page.evaluate(()=>window.hashRuns)).toBe(1);
  const history=await request(page,'/api/v1/uploads?limit=100');const upload=history.items[0];expect(upload.state).toBe('COMPLETED');

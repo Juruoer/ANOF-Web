@@ -107,6 +107,10 @@ test('profile and resource management distinguish inheritance from unlimited rat
   await expect(page).toHaveURL(site.origin + '/#/admin/resources');
   await page.getByRole('tab',{name:'传输管理'}).click();
   const rate = label => admin(page).locator('dt').filter({hasText:label}).locator('xpath=following-sibling::dd[1]');
+  await expect(rate('实例下载并发上限')).toHaveText('8');
+  await expect(rate('用户默认下载并发')).toHaveText('4');
+  await expect(rate('匿名下载池并发上限')).toHaveText('3');
+  await expect(admin(page)).toContainText('下载和预览共用下载并发与速率');
   await expect(rate('用户默认上传速率')).toHaveText('不限速');
   await expect(rate('用户默认下载速率')).toHaveText('不限速');
   await page.getByRole('button',{name:'修改用户默认速率'}).click();

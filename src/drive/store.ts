@@ -101,6 +101,12 @@ export class DriveStore {
         this.onChange();
     }
 
+    async returnFromPreview(cursor: string | undefined, previous: (string | undefined)[]) {
+        if (this.cursor === cursor || !this.#alive || this.loading || this.writing) return;
+        this.previous = previous.slice(-4);
+        await this.#read(this.route, cursor);
+    }
+
     async nextPage(): Promise<void> {
         if (!this.next || this.loading || this.writing) return;
         this.previous = [...this.previous.slice(-3), this.cursor];

@@ -4,6 +4,9 @@ import Dialog from '../../components/Dialog.vue';
 import UploadDialog from '../../components/upload/UploadDialog.vue';
 import {ElButton, ElProgress} from 'element-plus';
 import {downloadFile} from '../../drive/download.ts';
+import FileName from '../../preview/components/FileName.vue';
+import PreviewDialog from '../../preview/components/PreviewDialog.vue';
+import {previewItem, type PreviewItem} from '../../preview/navigation.ts';
 import DataTable from '../../components/DataTable.vue';
 import DriveOperationDialog from '../../components/drive/DriveOperationDialog.vue';
 import type {DriveOperation} from '../../components/drive/DriveOperationDialog.vue';
@@ -22,7 +25,11 @@ import {terminal} from '../protocol.ts';
 const props = defineProps<{
     store: TransferStore;
     drive: DriveApi;
+    blocked: boolean;
+    verificationFailed: boolean;
 }>();
+const preview = shallowRef<PreviewItem>();
+watch(() => props.verificationFailed, failed => { if (failed) preview.value = undefined; });
 const rows = shallowRef<Upload[]>([]), local = shallowRef<RecordValue[]>([]), revision = ref(0), error = ref(''),
     next = ref<string | null>(null), sort = ref<Sort>({by: 'created_at', order: 'desc'}),
     cursors = ref<(string | undefined)[]>([undefined]);
@@ -249,15 +256,57 @@ async function reupload(u: Upload) {
     });
 }
 
+function available(u: Upload): u is Upload & {result_node_id: string} {
+    return u.state === 'COMPLETED' && !!u.result_node_id && !u.result_deleted_at;
+}
+
+async function verifyResult(u: Upload, signal: AbortSignal) {
+    if (!available(u)) return '历史文件已删除。';
+    const node = await props.drive.node(u.result_node_id, signal);
+    if (node.kind !== 'file' || node.space_id !== u.space_id || node.sha256 !== u.actual_sha256)
+        return '文件与上传记录不一致，请在文件管理中核对。';
+}
+
+function previewFiles(uploads: Upload[]) {
+    return uploads.filter(available).map(upload => ({
+        id: upload.result_node_id, kind: 'file' as const, name: upload.name, size: upload.length, upload,
+        verify: (signal: AbortSignal) => verifyResult(upload, signal)
+    }));
+}
+
+function openResult(u: Upload) {
+    if (props.blocked || replacing.value || refreshing.value) return;
+    const items = previewFiles(rows.value);
+    const file = items.find(entry => entry.upload.id === u.id);
+    if (!file) return;
+    const order = sort.value, cursor = cursors.value.at(-1);
+    preview.value = previewItem({
+        async read(token, signal) {
+            const page = await props.store.api.list(token, signal, undefined, order);
+            return {items: previewFiles(page.items), next_cursor: page.next_cursor};
+        },
+        show(page) {
+            if (page.cursor === cursor || order !== sort.value) return;
+            epoch++;
+            replacing.value = true;
+            cursors.value = [...page.previous.slice(-4), page.cursor];
+            void load();
+        },
+        download: entry => void downloadResult(entry.upload),
+        action: () => undefined
+    }, {items, cursor, previous: cursors.value.slice(0, -1), next_cursor: next.value}, file);
+}
+
 async function downloadResult(u: Upload): Promise<void> {
+    if (!available(u) || props.blocked) return;
     try {
-        const node = await props.drive.node(u.result_node_id!, controller.signal);
-        if (!alive) return;
-        if (node.kind !== 'file' || node.space_id !== u.space_id || node.sha256 !== u.actual_sha256) {
-            notify('文件与上传记录不一致，请在文件管理中核对。', 'warning');
+        const message = await verifyResult(u, controller.signal);
+        if (!alive || props.blocked) return;
+        if (message) {
+            notify(message, 'warning');
             return;
         }
-        downloadFile(node.id);
+        downloadFile(u.result_node_id);
     } catch (e) {
         if (alive) notify(e instanceof ApiError && e.status === 404
             ? '文件不可用，可能已移入回收站或被删除，请检查回收站。' : describeFailure(e), 'warning');
@@ -269,7 +318,7 @@ function actions(u: Upload): RowAction[] {
         return [{
             label: '下载',
             run: () => downloadResult(u),
-            disabled: !!u.result_deleted_at,
+            disabled: !available(u),
             reason: '历史文件已删除。'
         }, {
             label: '删除记录',
@@ -437,7 +486,14 @@ function clearRecord(r: RecordValue) {
       <ElButton :disabled="!supported" @click="batch('cancel')">全部取消</ElButton>
     </div>
     <ElButton v-if="error && !replacing" @click="refresh">重试</ElButton>
-    <DataTable v-else :options="options" :loading="replacing" :refreshing="refreshing"/>
+    <DataTable v-else :options="options" :loading="replacing" :refreshing="refreshing">
+      <template #name="{row}">
+        <FileName v-if="available(row)" :name="row.name" @open="openResult(row)"/>
+        <template v-else>{{ row.name }}</template>
+      </template>
+    </DataTable>
+    <PreviewDialog v-if="preview" :initial="preview" :blocked="blocked" @close="preview=undefined"
+                   @unauthorized="drive.client.onUnauthenticated()"/>
     <ElButton v-if="cleanupCandidate" :disabled="store.busy||!supported" @click="clearRecord(cleanupCandidate)">
       释放最早已结束的本地记录名额
     </ElButton>

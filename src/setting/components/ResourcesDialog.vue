@@ -75,6 +75,7 @@ async function save() {
         </div>
         <small>{{ section.current.hint }}</small>
       </fieldset>
+      <small>下载和预览共用下载并发与速率。</small>
       <small v-if="user">并发可填 1～16，留空使用默认值。</small>
       <small>速率单位为 KiB/s，留空使用默认值，0 表示不限速，最大值为 1048576。</small>
     </div>

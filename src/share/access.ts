@@ -1,5 +1,5 @@
 import {ApiClient} from '../api/client.ts';
-import {decimal, id, invalid, keys, object, timestamp} from '../api/decode.ts';
+import {decimal, id, invalid, keys, maskedSharerName, object, timestamp} from '../api/decode.ts';
 import {ApiError, describeFailure} from '../api/errors.ts';
 import {pageQuery} from '../api/pagination.ts';
 import {validatePassword} from '../auth/protocol.ts';
@@ -47,11 +47,12 @@ export type SharedNode = ReturnType<typeof sharedNode>;
 
 export function visit(value: unknown, grant = false) {
     const raw = object(value);
-    keys(raw, ['root', 'viewer', 'expires_at', ...(grant ? ['access_token'] : [])]);
+    keys(raw, ['root', 'viewer', 'sharer_masked_name', 'expires_at', ...(grant ? ['access_token'] : [])]);
     if (grant && raw.access_token !== null) return invalid();
     const {viewer} = raw;
     if (viewer !== 'anonymous' && viewer !== 'member') return invalid();
-    return {viewer, root: sharedNode(raw.root), expires: timestamp(raw.expires_at)} as const;
+    return {viewer, sharerMaskedName: maskedSharerName(raw.sharer_masked_name),
+        root: sharedNode(raw.root), expires: timestamp(raw.expires_at)} as const;
 }
 export type Visit = ReturnType<typeof visit>;
 

@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import PreviewDialog from '../../preview/components/PreviewDialog.vue';
+import {previewItem, type PreviewItem} from '../../preview/navigation.ts';
+import FileName from '../../preview/components/FileName.vue';
 import Placeholder from '../../components/skeleton/Placeholder.vue';
 import UploadDialog from '../../components/upload/UploadDialog.vue';
 import type {TransferStore} from '../../transfer/store.ts';
@@ -17,7 +20,9 @@ import {notify} from '../../components/notifications.ts';
 import {canEdit, type Node} from '../protocol.ts';
 import type {DrivePageContext} from '../page.ts';
 
-const {context, transfers, blocked} = defineProps<{ context: DrivePageContext; transfers: TransferStore; blocked: boolean }>();
+const {context, transfers, blocked, verificationFailed} = defineProps<{
+    context: DrivePageContext; transfers: TransferStore; blocked: boolean; verificationFailed: boolean;
+}>();
 const {s, space, busy, loading, error, operation, uploadTarget, confirm, upload, showOperation, afterCopy} = context;
 const store = s.value;
 const sharing = shallowRef<Node>();
@@ -41,6 +46,29 @@ watch([() => transfers, () => blocked, () => s.value.viewVersion],
             refresh.dispose();
         });
     }, {immediate: true, flush: 'sync'});
+
+const preview = shallowRef<PreviewItem>();
+watch([() => verificationFailed, () => s.value.viewVersion], () => { preview.value = undefined; });
+
+function openFile(file: Node) {
+    if (busy.value || blocked) return;
+    const {route, directory, sort, nodes, cursor, previous, next} = store;
+    if (file.kind === 'directory') {
+        void store.go({kind: 'directory', space: file.space_id, node: file.id});
+        return;
+    }
+    if (route.kind !== 'search' && !directory) return;
+    preview.value = previewItem<Node>({
+        read: (cursor, signal) => route.kind === 'search'
+            ? store.api.search(route.space, route.query, cursor, signal, sort)
+            : store.api.children(directory!, cursor, signal, sort),
+        show(page) {
+            if (store.route === route && store.sort === sort) void store.returnFromPreview(page.cursor, page.previous);
+        },
+        download: node => downloadFile(node.id),
+        action: node => canShare(node) ? {label: '分享', run: () => { sharing.value = node; }} : undefined
+    }, {items: nodes, cursor, previous, next_cursor: next}, file);
+}
 
 function copyLabel(node: Node) {
     return node.kind === 'directory' ? '复制目录' : '复制文件';
@@ -86,7 +114,7 @@ function nodeActions(node: Node): RowAction[] {
         label: '打开目录', run: () => {
             void s.value.go({kind: 'directory', space: node.space_id, node: node.id});
         }
-    }] : [{label: '下载', run: () => downloadFile(node.id)}];
+    }] : [{label: '下载', run: () => downloadFile(node.id)}, {label: '预览', run: () => openFile(node)}];
     if (canShare(node)) actions.push({label: '分享', run: () => { sharing.value = node; }});
     if (node.parent_id) actions.push({label: copyLabel(node), run: () => copy(node)});
     if (s.value.route.kind === 'search' && node.parent_id)
@@ -207,7 +235,11 @@ function mkdir() {
         </div>
       </fieldset>
       <p v-else-if="s.route.kind==='search'">搜索结果：{{ s.route.query }}</p>
-      <DataTable :options="fileOptions" :loading="loading" :refreshing="busy"/>
+      <DataTable :options="fileOptions" :loading="loading" :refreshing="busy">
+        <template #name="{row}"><FileName :name="row.name" @open="openFile(row)"/></template>
+      </DataTable>
+      <PreviewDialog v-if="preview" :initial="preview" :blocked="blocked" @close="preview=undefined"
+                     @unauthorized="store.api.client.onUnauthenticated()"/>
     </template>
     <CreateDialog v-if="sharing" :api="shareApi" :node="sharing" @close="sharing=undefined"/>
     <UploadDialog v-if="uploadTarget" :drive="s.api" :store="transfers" :fixed="uploadTarget"

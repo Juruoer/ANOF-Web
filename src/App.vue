@@ -28,6 +28,10 @@ watch([() => app?.state.epoch, () => app?.guest], () => {
     logoutVisible.value = false;
 }, {flush: 'sync'});
 
+async function refreshGuestIdentity() {
+    await app?.identity.refreshAutomatically();
+}
+
 function search(kind: 'private' | 'public', query: string) {
     if (!app || app.blocked) return;
     pendingSearch.value = {kind, query};
@@ -63,7 +67,9 @@ async function logout() {
   <template v-else-if="app.guest">
     <Placeholder v-if="app.state.phase==='checking' || app.checkingGuest" :lines="3"/>
     <SharedView v-else :entry="app.guest" :epoch="app.state.epoch"
-                :display-name="app.blocked ? undefined : app.state.user?.display_name"/>
+                :display-name="app.blocked ? undefined : app.state.user?.display_name"
+                :drive="app.drive" :blocked="app.blocked" :refresh-identity="refreshGuestIdentity"
+                @quota="app.quota=$event"/>
   </template>
   <template v-else>
     <div class="desktop-shell"

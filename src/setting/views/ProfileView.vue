@@ -91,7 +91,12 @@ function save() {
     </template>
     <template v-else-if="policy">
       <dt>上传并发上限</dt><dd>{{ policy.upload.effective }} 个文件</dd>
-      <dt>下载并发上限</dt><dd>{{ policy.download.effective }} 个文件</dd>
+      <dt>
+        <ElTooltip placement="top" :trigger="['hover','focus']" content="下载和预览共用下载并发与速率。">
+          <span tabindex="0" class="capacity-help">下载并发上限</span>
+        </ElTooltip>
+      </dt>
+      <dd>{{ policy.download.effective }} 个请求</dd>
       <dt>账户上传速率</dt><dd>{{ rateText(policy.speed.effective.upload_kib_s) }}</dd>
       <dt>账户下载速率</dt><dd>{{ rateText(policy.speed.effective.download_kib_s) }}</dd>
       <dt>

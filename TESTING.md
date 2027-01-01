@@ -16,7 +16,7 @@ Web 测试分为 Node 单元测试和真实浏览器测试。修改上传恢复�
 
 `tools:check` 核对运行工具、包版本、许可和锁记录；`build` 先运行包含 Vue 模板的 vue-tsc 类型检查，再生成浏览器测试使用的 `dist/`。单独检查类型可以用 `./scripts/npm.sh run typecheck`。
 
-[package.json](package.json) 的 `test:unit` 使用 Node 自带测试运行器，选择 `tests/unit/*.test.mjs`，并发数为 1、单测试期限为 30 秒。静态边界测试另设十秒期限，并启动真实的本地 Vite HTTP 服务，因此执行环境需要允许监听回环端口。`support.mjs` 是数据与响应辅助文件，不是单独测试入口。
+[package.json](package.json) 的 `test:unit` 使用 Node 自带测试运行器，选择 `tests/unit/*.test.mjs`，并发数为 1、单测试期限为 30 秒。静态边界测试另设十秒期限，使用独立临时缓存启动真实的本地 Vite HTTP 服务，因此执行环境需要允许监听回环端口。`support.mjs` 是数据与响应辅助文件，不是单独测试入口。
 
 | 文件 | 检查内容 |
 | --- | --- |
@@ -24,7 +24,8 @@ Web 测试分为 Node 单元测试和真实浏览器测试。修改上传恢复�
 | [identity.test.mjs](tests/unit/identity.test.mjs) | 登录错误码与状态码匹配、身份引导、秘密不入状态、迟到响应、登出门控、改密与资料冲突 |
 | [deletion-batch.test.mjs](tests/unit/deletion-batch.test.mjs)、[deletion-tasks.test.mjs](tests/unit/deletion-tasks.test.mjs) | 注销身份转换、逐项回执、按原 ID 核对、状态筛选、游标失效和迟到读取 |
 | [share.test.mjs](tests/unit/share.test.mjs) | 分享字段与密码规则、创建结果未知时按键核对、同名分享按 ID 匹配、整页删除合并通知 |
-| [access.test.mjs](tests/unit/access.test.mjs) | 链接片段清理、访客响应字段白名单、访问凭据隔离、账户失效和限流 |
+| [access.test.mjs](tests/unit/access.test.mjs) | 链接片段清理、访客响应字段白名单、访问凭据隔离、遮掩名称、账户失效、保存回执及未知结果核对、限流 |
+| [preview.test.mjs](tests/unit/preview.test.mjs) | 预览路径、类型与版本、分段读取、UTF-8 截断、图片和封面限制、跨页导航与 Markdown 链接 |
 | [drive.test.mjs](tests/unit/drive.test.mjs) | 文件与回收站解码、权限、分页、目录复制及未知结果核对、发布后节流刷新和视图切换 |
 | [admin.test.mjs](tests/unit/admin.test.mjs) | 管理员范围、额度和存储统计、邀请码寿命、回看和单项及批量删除的响应校验、条件更新及身份销毁 |
 | [policies.test.mjs](tests/unit/policies.test.mjs) | 方向和账户绑定、有效并发、默认速率与显式零值、登记计数、资源分组部分成功和冲突核对 |
@@ -81,7 +82,7 @@ export ANOF_TEST_CERTUTIL=/absolute/path/to/certutil
 `ANOF_TEST_CONTENT` 默认是 `plain`。需要验证加密内容时，先完成默认模式的全量测试并留存摘要，再用同一份 dist 执行以下专项测试。这里的明文和加密指实例的内容存储，两种模式下浏览器都使用 HTTPS。
 
 ```sh
-filter='administrator manages private|real Worker zero|unknown PATCH persists|paused uploads resume after reload|guest password retry'
+filter='administrator manages private|real Worker zero|unknown PATCH persists|paused uploads resume after reload|guest password retry|share save |preview |upload history previews'
 ANOF_TEST_CONTENT=encrypted ./scripts/npm.sh run test:e2e -- --project=chromium --grep "$filter"
 # 留存 Chromium 摘要后再单独运行同一组 Firefox 用例
 ANOF_TEST_CONTENT=encrypted ./scripts/npm.sh run test:e2e -- --project=firefox --no-deps --grep "$filter"
@@ -104,7 +105,9 @@ ANOF_TEST_CONTENT=encrypted ./scripts/npm.sh run test:e2e -- --project=firefox -
 | 文件 | 浏览器边界 |
 | --- | --- |
 | [share.spec.mjs](tests/e2e/share.spec.mjs) | 文件和目录分享、同一节点多条链接、密码展示、剪贴板失败、撤销与批量删除、创建回执丢失、隐藏页面与迟到回看 |
-| [access.spec.mjs](tests/e2e/access.spec.mjs) | 密码输入前的账户核对、匿名和登录访问、密码重试、地址清理、Cookie 路径隔离、重启、目录分页、移出范围、下载与撤销后的 Range、跨页上传和未知登出 |
+| [access.spec.mjs](tests/e2e/access.spec.mjs) | 密码输入前的账户核对、匿名和登录访问、密码重试、地址清理、Cookie 路径隔离、重启、目录分页、移出范围、下载与撤销后的 Range、跨页上传和未知登出、登录后保存当前子树、部分成功与回执丢失、切换账户和跨页预览 |
+| [preview.spec.mjs](tests/e2e/preview.spec.mjs) | 按需预览、上传历史、Markdown 安全与代码高亮、语法模块失败、文本截断、图片变换、封面、原生播放和资源释放 |
+| [preview-resources.spec.mjs](tests/e2e/preview-resources.spec.mjs) | 受保护响应、伪装格式、UTF-8 与 UTF-16 LE 的 HEAD 结果、分享范围与计数、仅余一个下载名额时拖动和重试、会话失效及迟到响应 |
 | [account.spec.mjs](tests/e2e/account.spec.mjs) | 私有 CA、实际 Cookie、登录注册改密登出、身份冲突、未知登出与生命周期门控、未变身份下的草稿/焦点保留和临时失败准入 |
 | [admin.spec.mjs](tests/e2e/admin.spec.mjs) | 账户资料、新用户配额、概况轮询与用户默认速率、禁用账户的正确密码和错误密码提示、管理员单人及批量注销、验密拒绝、受理响应丢失后的核对、任务列表及批量撤邀；邀请创建、查看和删除、停用账户的会话失效、管理额度、私有数据隔离、分页、秘密清理与普通表单草稿保留 |
 | [desktop.spec.mjs](tests/e2e/desktop.spec.mjs) | Vue 桌面布局、注册错误汇总、密码确认、当前页三态选择、祖先路径、部分批量失败、容量与 CSP、同页复用摘要续传、删除终态记录、批量恢复和清除、祖先改名后的原路径恢复；保存不含秘密的界面截图 |
@@ -115,6 +118,8 @@ ANOF_TEST_CONTENT=encrypted ./scripts/npm.sh run test:e2e -- --project=firefox -
 | [transfer.spec.mjs](tests/e2e/transfer.spec.mjs) | 本人注销后两份会话失效及上传停止、真实 Worker 上传和原生下载、实例预算不足和回收站文件下载提示、响应丢失恢复、登记与发布重名、READY 决策、跨标签锁、IDB 容量/结构/损坏、暂停取消、身份失效与本地时钟、跨 SPA 上传面板与登出确认 |
 
 受控延迟用例延后目录响应，检查表头、五行占位和 `aria-hidden`，验证刷新保留旧行、失败退出加载以及重读恢复。资源对话框在读取期间关闭后，旧结果不能覆盖新草稿。手动复查时，可在浏览器开发者工具中给请求增加约 800 毫秒延迟，依次打开空目录、翻页、刷新和取消弹窗。恢复正常网络后检查快速读取是否闪烁。
+
+预览测试使用小型图片、音视频及文本样本。检查预览 HEAD 与分段 GET 的状态、类型、ETag 和范围，确认关闭后释放媒体源与下载名额。拖动进度时，浏览器可能先发新请求再取消旧请求，测试同时检查已有附件仍能完成。仅比较样本的请求顺序和计数，不能推断所有浏览器都支持相同编码。受控模块加载失败用于检查页面能否继续显示代码原文。
 
 分享测试使用临时链接，检查地址栏中的令牌已移除、兑换请求的来源和身份、密码错误后的重试及服务重启后的访问失效。受控可见性事件只验证指定回调。在 WSL 中，夹具等测试分享创建满 10 秒再打开，降低时钟回拨对授权时间检查的干扰。准备时间计入原用例期限，不重试兑换。若兑换或读取子目录出现 404，保留状态码及相对创建时间，区分链接失效与测试环境时钟回拨。不得输出原始链接、Cookie、密码或请求体。
 

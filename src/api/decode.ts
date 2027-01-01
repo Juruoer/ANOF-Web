@@ -23,6 +23,12 @@ export function text(value: unknown, maxBytes = 1024, minBytes = 0): string {
     return value;
 }
 
+export function maskedSharerName(value: unknown): string {
+    const name = text(value, 7, 4);
+    if (!/^.\*{3}$/u.test(name)) return invalid();
+    return name;
+}
+
 export function decimal(value: unknown, max = UINT64_MAX, min = 0n): string {
     const raw = text(value, 20, 1);
     if (!/^(0|[1-9][0-9]*)$/u.test(raw)) return invalid();
