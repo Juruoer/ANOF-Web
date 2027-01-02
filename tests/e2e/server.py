@@ -126,7 +126,7 @@ def serve(args):
     # 后端只使用自身构建时链接配置，不继承浏览器私有动态库设置。
     os.environ.pop('LD_LIBRARY_PATH', None)
     os.environ.pop('ALSA_CONFIG_PATH', None)
-    require(run_command([args.anof, '--version']).strip() == b'ANOF 0.3.2', 'expected ANOF 0.3.2')
+    require(run_command([args.anof, '--version']).strip() == b'ANOF 0.3.4', 'expected ANOF 0.3.4')
     mode = os.environ.get('ANOF_TEST_CONTENT', 'plain')
     require(mode in ('plain', 'encrypted'), 'invalid fixture content mode')
     # ANOF disallows writable ancestors such as /tmp for the external content key.
@@ -137,10 +137,10 @@ def serve(args):
         root = base / 'instance'; root.mkdir()
         initialize(args.anof, root, mode == 'encrypted')
         metadata = root / '.anof'
-        require(json.loads((metadata / 'instance.json').read_text())['format_version'] == 13, 'unexpected instance format')
+        require(json.loads((metadata / 'instance.json').read_text())['format_version'] == 15, 'unexpected instance format')
         db = sqlite3.connect((metadata / 'metadata.sqlite3').as_uri() + '?mode=ro', uri=True)
         try:
-            require(db.execute('PRAGMA user_version').fetchone() == (13,), 'unexpected database format')
+            require(db.execute('PRAGMA user_version').fetchone() == (15,), 'unexpected database format')
         finally:
             db.close()
         # Keep both ports distinct and unavailable to the backend while it binds its own port.
@@ -217,7 +217,7 @@ extendedKeyUsage = serverAuth
             backend = Child([args.anof, 'serve', '--root', str(root)])
             backend_port = ready_port(backend)
             prior_log = b''
-            headers = ['Authorization', 'Cookie', 'Origin', 'X-ANOF-Request', 'X-ANOF-Share', 'Content-Type', 'Content-Length',
+            headers = ['User-Agent', 'Authorization', 'Cookie', 'Origin', 'X-ANOF-Request', 'X-ANOF-Share', 'Content-Type', 'Content-Length',
                        'If-Match', 'If-None-Match', 'Range', 'If-Range', 'Upload-Offset']
             forwarded = '\n'.join(f'proxy_set_header {h} $http_{h.lower().replace("-", "_")};' for h in headers)
             upstream = f'''proxy_pass http://127.0.0.1:{backend_port};

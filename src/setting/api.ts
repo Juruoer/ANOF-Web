@@ -1,3 +1,4 @@
+import {storageStatistics} from './statistics.ts';
 import {overview, quotaDefaults, quotaDefaultsTag, runtime} from './overview.ts';
 import {concurrency, rates, type Direction, type Rates} from './policies.ts';
 import {ApiClient} from '../api/client.ts';
@@ -220,6 +221,10 @@ export class AdminApi {
                 return {limits, etag: quotaDefaultsTag(h.get('etag'), instance)};
             }
         });
+    }
+
+    statistics(signal: AbortSignal) {
+        return this.client.request('/api/v1/admin/storage/statistics', {status: 200, signal, decode: storageStatistics});
     }
 
     storage(signal?: AbortSignal) {

@@ -4,7 +4,7 @@
 
 ## 同机部署
 
-如果 README 所列版本的 ANOF 已部署在这台服务器上，可以让现有的 HTTPS 站点同时提供 Web 页面。开始前，按 [ANOF 的 nginx 配置说明](https://github.com/Juruoer/ANOF/blob/239894f385512811f31538b3edb39a80cfa1ae12/deploy/README.md#配置-nginx) 配好 API 代理，确认站点域名与 `public_origin` 一致，且浏览器信任站点证书。
+如果 README 所列版本的 ANOF 已部署在这台服务器上，可以让现有的 HTTPS 站点同时提供 Web 页面。开始前，按 [ANOF 的 nginx 配置说明](https://github.com/Juruoer/ANOF/blob/38c7534bb2d042be344751ae0dd6774ebe7f1337/deploy/README.md#配置-nginx) 配好 API 代理，确认站点域名与 `public_origin` 一致，且浏览器信任站点证书。
 
 把**整个** `dist/` 复制到这台服务器，例如使首页位于 `/srv/anof-web/dist/index.html`，并允许 nginx 工作进程读取该目录。在 nginx 的 `http` 配置中加载发行版提供的 `mime.types`，使 JS 模块、CSS 等按正确类型返回。
 
@@ -85,6 +85,7 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Host drive.example.com;
         proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header User-Agent $http_user_agent;
         proxy_set_header Origin $http_origin;
         proxy_set_header Connection "";
         proxy_request_buffering off;
@@ -102,6 +103,12 @@ server {
 
 A 的示例关闭请求日志，B 沿用 API 模板的脱敏日志。自定义配置时，避免记录 Cookie、授权头和含敏感参数的请求地址。两层代理都应保留流式转发、条件请求头、Range 和 Upload-Offset。不要自动重试写入或用静态错误页替换 API 的 409、429 和 503 响应，客户端需要读取错误码并核对上传进度。
 
+## 服务器能力与登录来源
+
+页面启动时会向同源的 `GET /api/v1/server/info` 发送不带 Cookie 的请求。请允许匿名访问该入口，保留 JSON 响应。若页面提示无法识别服务器能力，请先检查请求是否被重定向到登录页、被静态首页覆盖或转发到了其他版本的 API。
+
+同机部署时检查直接连接 ANOF 的代理，分机部署时同时检查 A 和 B。沿用旧配置且使用请求头白名单时，补上 `proxy_set_header User-Agent $http_user_agent;`，让服务端识别浏览器和平台。连接 ANOF 的代理应使用 `proxy_set_header X-Forwarded-For $remote_addr;` 覆盖来访请求的转发头。分机时先按上文让 B 只信任来自 A 的真实地址信息。
+
 ## 分享链接与代理
 
 分享链接使用公开站点根地址和 `#/shared/` 片段。浏览器从片段中读取令牌，代理只需要提供首页和原有的 `/api/` 转发。不要把令牌改写到路径或查询参数中。更换公开域名后，已发出的完整链接仍指向原站点。
@@ -118,6 +125,8 @@ A 的示例关闭请求日志，B 沿用 API 模板的脱敏日志。自定义�
 
 代理须转发 HEAD、GET 以及 `Range`、`If-Range`、`If-Match`、`If-None-Match`，原样返回 `ETag`、`Content-Range`、`Accept-Ranges`、`Content-Disposition` 和缓存控制头。关闭 API 缓存，不对预览正文压缩或转码。播放视频并拖动进度条时，可在浏览器网络面板检查分段请求是否收到 206 和匹配的字节范围。
 
+限速时频繁跳转可能使多个 Range 请求重叠。保持 `proxy_buffering off`，检查每一层代理是否将浏览器断开传给上游，避免启用 `proxy_ignore_client_abort on`。预览 HEAD 成功只说明能读取文件信息，正文请求仍受下载并发限制。
+
 发布新构建时一并部署 `assets/` 下的 Worker 和按需加载的语法模块。若页面能打开但代码没有高亮，请在网络面板检查脚本请求是否返回 JavaScript，排除旧缓存、缺失分块或回退到首页。预览 HEAD 返回 415 表示文件内容未通过格式识别，调整静态文件的扩展名映射无法解决。
 
 ## 检查配置
@@ -125,6 +134,8 @@ A 的示例关闭请求日志，B 沿用 API 模板的脱敏日志。自定义�
 上传会按网络情况调整分块大小。请确保从浏览器到 API 的每层代理都允许至少 8 MiB 的 PATCH 请求体。若小文件能上传、大文件在提速后收到 413，请逐层检查请求体大小限制。
 
 在每台改过配置的机器上运行 `sudo nginx -t`，通过后按该机器的服务管理方式重新加载 nginx。在浏览器打开公开域名，检查首页和静态资源能加载、`/health/ready` 返回就绪信息，再登录、上传一个小文件并下载核对。浏览器开发者工具中，页面和 API 应使用相同的 HTTPS 协议、主机和端口。
+
+登录后打开“个人中心 → 登录与安全 → 登录管理”，检查当前登录的来源和平台。分机时若所有来源均显示为前置代理地址，请核对受信任的代理地址及转发头。
 
 若要检查并发上传，可用并发上限为 2 的账户同时上传三个文件。暂停一个正在上传的文件，等当前分块得到确认后，检查等待项的已确认字节是否增长。
 

@@ -12,6 +12,8 @@ function loginFailure(error: unknown): string {
     if (error instanceof ApiError && error.kind === 'rejected') {
         if (error.status === 401 && error.code === 'INVALID_CREDENTIALS') return INVALID_CREDENTIALS;
         if (error.status === 403 && error.code === 'ACCOUNT_DISABLED') return ACCOUNT_DISABLED;
+        if (error.status === 409 && error.code === 'SESSION_LIMIT_REACHED')
+            return '活动会话已达上限。请在仍在线的客户端退出其他登录，或等待登录到期、联系管理员。';
     }
     return describeFailure(error);
 }
@@ -54,7 +56,8 @@ export class IdentityStore {
         api.onUnauthenticated = () => this.invalidate('会话已失效，请重新登录。');
         api.canRequest = (path, options) => (options.identityCheck === true && path === '/api/v1/users/me' && (options.method ?? 'GET') === 'GET') ||
             (path === '/api/v1/users/me/password' && options.identity === false && this.#state.busy) ||
-            ['/api/v1/auth/sessions', '/api/v1/auth/register', '/api/v1/auth/session'].includes(path) ||
+            (options.method === 'POST' && (path === '/api/v1/auth/sessions' || path === '/api/v1/auth/register')) ||
+            (options.method === 'DELETE' && path === '/api/v1/auth/session') ||
             (this.#state.phase === 'authenticated' && this.#state.verification === 'verified');
     }
 

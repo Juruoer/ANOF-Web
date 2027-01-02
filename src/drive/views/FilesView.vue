@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type {Capabilities} from '../../server/protocol.ts';
 import PreviewDialog from '../../preview/components/PreviewDialog.vue';
 import {previewItem, type PreviewItem} from '../../preview/navigation.ts';
 import FileName from '../../preview/components/FileName.vue';
@@ -20,8 +21,8 @@ import {notify} from '../../components/notifications.ts';
 import {canEdit, type Node} from '../protocol.ts';
 import type {DrivePageContext} from '../page.ts';
 
-const {context, transfers, blocked, verificationFailed} = defineProps<{
-    context: DrivePageContext; transfers: TransferStore; blocked: boolean; verificationFailed: boolean;
+const {context, transfers, blocked, verificationFailed, capabilities} = defineProps<{
+    capabilities: Capabilities; context: DrivePageContext; transfers: TransferStore; blocked: boolean; verificationFailed: boolean;
 }>();
 const {s, space, busy, loading, error, operation, uploadTarget, confirm, upload, showOperation, afterCopy} = context;
 const store = s.value;
@@ -30,7 +31,7 @@ const shareApi = new ShareApi(store.api.client);
 watch([() => blocked, () => s.value.route], () => { sharing.value = undefined; });
 
 function canShare(node: Node) {
-    return space.value?.kind === 'private' && node.space_id === space.value.id && canEdit(node, space.value, store.api.user);
+    return capabilities.sharing && space.value?.kind === 'private' && node.space_id === space.value.id && canEdit(node, space.value, store.api.user);
 }
 
 watch([() => transfers, () => blocked, () => s.value.viewVersion],
@@ -57,7 +58,7 @@ function openFile(file: Node) {
         void store.go({kind: 'directory', space: file.space_id, node: file.id});
         return;
     }
-    if (route.kind !== 'search' && !directory) return;
+    if (!capabilities.preview || (route.kind !== 'search' && !directory)) return;
     preview.value = previewItem<Node>({
         read: (cursor, signal) => route.kind === 'search'
             ? store.api.search(route.space, route.query, cursor, signal, sort)
@@ -236,9 +237,11 @@ function mkdir() {
       </fieldset>
       <p v-else-if="s.route.kind==='search'">搜索结果：{{ s.route.query }}</p>
       <DataTable :options="fileOptions" :loading="loading" :refreshing="busy">
-        <template #name="{row}"><FileName :name="row.name" @open="openFile(row)"/></template>
+        <template #name="{row}">
+          <FileName :disabled="row.kind==='file' && !capabilities.preview" :name="row.name" @open="openFile(row)"/>
+        </template>
       </DataTable>
-      <PreviewDialog v-if="preview" :initial="preview" :blocked="blocked" @close="preview=undefined"
+      <PreviewDialog v-if="preview" :capabilities="capabilities" :initial="preview" :blocked="blocked" @close="preview=undefined"
                      @unauthorized="store.api.client.onUnauthenticated()"/>
     </template>
     <CreateDialog v-if="sharing" :api="shareApi" :node="sharing" @close="sharing=undefined"/>

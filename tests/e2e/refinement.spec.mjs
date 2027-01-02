@@ -45,7 +45,7 @@ test('server admission precedes payload; priority, page-wide pause and resume sh
 test('user batch disable skips administrator and summarizes selected accounts',async({page,site})=>{
  await login(page,site.origin);
  const inviteSecret=await page.evaluate(async()=>{const headers={'Content-Type':'application/json','X-ANOF-Request':'1'};const invite=await(await fetch('/api/v1/admin/invites',{method:'POST',headers,body:'{}'})).json();const response=await fetch('/api/v1/auth/register',{method:'POST',headers,body:JSON.stringify({login:'batch_member',display_name:'Batch Member',password:'batch-password-123',invite_token:invite.token,credential_mode:'cookie'})});if(!response.ok)throw Error('Registration fixture failed');return invite.token;});
- site.secrets.push('batch-password-123',inviteSecret);await page.locator('.sidebar .el-sub-menu__title').click();
+ site.secrets.push('batch-password-123',inviteSecret);await page.locator('.sidebar .el-sub-menu__title', {hasText:'管理员管理'}).click();
   await page.getByRole('menuitem',{name:'用户管理',exact:true}).click();
  const table=page.locator('.admin .el-table');await expect(table.locator('.el-table__body-wrapper tr')).toHaveCount(2);await table.locator('.el-table__header-wrapper').getByRole('checkbox').check();await page.getByRole('button',{name:'禁用所选用户'}).click();
  const disabled=page.waitForResponse(r=>r.url().endsWith('/admin/users/batch/disable'));

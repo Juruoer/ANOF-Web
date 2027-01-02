@@ -25,7 +25,7 @@ const sections = [
 ] as const;
 const active = computed(() => {
     if (driveSection(props.route) || props.route === 'shares') return 'private/files';
-    if (adminSection(props.route) || ['account', 'password', 'capacity'].includes(props.route)) return 'account';
+    if (adminSection(props.route) || ['account', 'password', 'sessions', 'security', 'capacity'].includes(props.route)) return 'account';
     return props.route === 'upload' ? 'transfers' : props.route;
 });
 

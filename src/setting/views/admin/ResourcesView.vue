@@ -13,12 +13,13 @@ import {describeFailure} from '../../../api/errors.ts';
 import {dateText} from '../../../components/table.ts';
 import ResourcesDialog from '../../components/ResourcesDialog.vue';
 import LimitsDialog from '../../components/LimitsDialog.vue';
+import StorageStatistics from '../../components/StorageStatistics.vue';
 import ResourceFacts from '../../components/ResourceFacts.vue';
 import type {AdminPageContext} from '../../page.ts';
 
-const props = defineProps<{context: AdminPageContext; quota: ManagedQuota | null; overview: Overview | null; blocked: boolean}>();
+const props = defineProps<{statisticsEnabled: boolean; sharingEnabled: boolean; context: AdminPageContext; quota: ManagedQuota | null; overview: Overview | null; blocked: boolean}>();
 const {s} = props.context;
-const onOverview = ref(true), editor = ref<'defaults' | 'public' | 'budget' | 'rates'>();
+const tab = ref('0'), editor = ref<'defaults' | 'public' | 'budget' | 'rates'>();
 const locked = computed(() => props.blocked || s.value.loading || s.value.writing || !props.overview || !props.quota);
 const visible = ref(!document.hidden);
 const usage = shallowRef<Overview['runtime']>();
@@ -30,7 +31,7 @@ watch(() => props.overview, value => {
     usage.value = value?.runtime;
     stale.value = false;
 }, {immediate: true});
-watch(() => onOverview.value && visible.value && !locked.value, (active, _, cleanup) => {
+watch(() => tab.value === '0' && visible.value && !locked.value, (active, _, cleanup) => {
     if (!active) return;
     const controller = new AbortController();
     const {signal} = controller;
@@ -79,7 +80,7 @@ const budget = computed(() => {
 </script>
 
 <template>
-  <ElTabs @tab-change="onOverview=String($event)==='0'" aria-label="资源管理">
+  <ElTabs @tab-change="tab=String($event)" aria-label="资源管理">
     <ElTabPane label="概况" name="0">
       <ResourceFacts :facts="{
         '注册用户数 / 上限': overview ? overview.registered + ' / ' + overview.userLimit : undefined,
@@ -112,6 +113,9 @@ const budget = computed(() => {
       <ResourceFacts :facts="budget"/>
       <ElButton :disabled="locked" @click="editor='budget'">修改内容预算</ElButton>
     </ElTabPane>
+    <ElTabPane v-if="statisticsEnabled" label="存储统计" name="statistics" lazy>
+      <StorageStatistics v-if="tab==='statistics'" :ref="context.panel" :api="s.api"/>
+    </ElTabPane>
     <ElTabPane label="传输管理" name="transfer" lazy>
       <h3>速率与并发</h3>
       <p>下载和预览共用下载并发与速率。登录访客使用账户额度，匿名访客共享匿名下载池，两者都受实例上限约束。</p>
@@ -137,7 +141,7 @@ const budget = computed(() => {
         '历史保留期': transfer && days(transfer.upload_history_retention_days)
       }"/>
     </ElTabPane>
-    <ElTabPane label="分享管理" name="sharing" lazy>
+    <ElTabPane v-if="sharingEnabled" label="分享管理" name="sharing" lazy>
       <ResourceFacts :facts="{
         '默认有效期': sharing && days(sharing.default_expiration_days),
         '最长有效期': sharing && days(sharing.max_expiration_days),

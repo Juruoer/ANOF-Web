@@ -30,7 +30,7 @@ test('login obtains instance identity through me; no bearer token or credential 
   const calls = [];
   const store = new IdentityStore(new ApiClient('https://localhost', async (path, init) => {
     calls.push(path);
-    if (path.endsWith('/sessions')) { assert.equal(JSON.parse(init.body).credential_mode, 'cookie'); return loginResult(); }
+    if (path.endsWith('/sessions')) { assert.deepEqual(JSON.parse(init.body), {login:'alice', password:PASSWORD, credential_mode:'cookie'}); return loginResult(); }
     return me();
   }));
   await store.login('alice', PASSWORD);
@@ -251,7 +251,7 @@ test('login distinguishes only the documented status and error code pairs', asyn
     [403, 'INVALID_CREDENTIALS', /服务器拒绝/u],
     [401, 'ACCOUNT_DISABLED', /服务器拒绝/u],
     [429, 'RATE_LIMITED', /请求过于频繁/u],
-    [409, 'SESSION_LIMIT_REACHED', /活动会话已达上限/u],
+    [409, 'SESSION_LIMIT_REACHED', /活动会话已达上限.*退出其他登录.*等待登录到期.*联系管理员/u],
   ]) {
     const client = new ApiClient('https://localhost', async () => fault(status, code));
     const store = new IdentityStore(client);

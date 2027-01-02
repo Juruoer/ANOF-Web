@@ -4,14 +4,15 @@ import {ElButton, ElDialog} from 'element-plus';
 import {ArrowLeft, ArrowRight, Back, Download} from '@element-plus/icons-vue';
 import {ApiError} from '../../api/errors.ts';
 import Placeholder from '../../components/skeleton/Placeholder.vue';
-import {inspectPreview, previewPath, readText, readImage, type Preview} from '../api.ts';
+import type {Capabilities} from '../../server/protocol.ts';
+import {inspectPreview, previewEnabled, previewPath, readText, readImage, type Preview} from '../api.ts';
 import type {PreviewItem} from '../navigation.ts';
 import {ImageError} from '../image.ts';
 import ImagePreview from './ImagePreview.vue';
 import MediaPreview from './MediaPreview.vue';
 import TextPreview from './TextPreview.vue';
 
-const props = defineProps<{initial: PreviewItem; share?: string; blocked: boolean}>();
+const props = defineProps<{initial: PreviewItem; capabilities: Capabilities; share?: string; blocked: boolean}>();
 const emit = defineEmits<{close: []; unauthorized: []}>();
 const item = shallowRef(props.initial);
 defineExpose({item});
@@ -20,7 +21,7 @@ const navigationError = ref(false);
 const image = shallowRef<Blob>();
 const media = shallowRef<Preview>();
 const text = shallowRef<Awaited<ReturnType<typeof readText>>>();
-const error = shallowRef<{message: string; action: 'download' | 'return' | 'retry'}>();
+const error = shallowRef<{message: string; action: 'download' | 'return' | 'retry' | 'media'}>();
 const revision = ref(0);
 let controller = new AbortController();
 
@@ -37,13 +38,18 @@ function failed(cause: unknown) {
         error.value = {message: cause.message, action: 'download'};
     } else if (status === 403 || status === 404) {
         error.value = {message: '文件不存在或已失效。', action: 'return'};
+    } else if (cause instanceof ApiError && cause.code === 'MEDIA_UNSUPPORTED') {
+        error.value = {message: '当前浏览器不支持该媒体格式。', action: 'download'};
     } else if (status === 415 || (cause instanceof ApiError && cause.code === 'INVALID_TEXT')) {
         error.value = {message: '该文件格式暂不支持预览。', action: 'download'};
     } else {
         const message = status === 429 ? '当前下载任务过多，请稍后重试。'
             : status === 503 ? '服务繁忙，请稍后重试。'
             : status === 412 || status === 416 ? '文件内容已变化，请重新读取。' : '预览加载失败，请重试。';
-        error.value = {message, action: 'retry'};
+        // A native media error can indicate a rejected range or an unsupported codec.
+        error.value = media.value && (!status || status === 429 || status === 503)
+            ? {message: status ? message : '媒体加载失败，请重试或下载原文件。', action: 'media'}
+            : {message, action: 'retry'};
     }
 }
 
@@ -81,6 +87,10 @@ watch([item, revision], async () => {
         }
         const meta = await inspectPreview(previewPath(current.id, props.share), current.size, signal);
         if (signal.aborted) return;
+        if (!previewEnabled(meta, props.capabilities)) {
+            error.value = {message: '该文件格式暂不支持预览。', action: 'download'};
+            return;
+        }
         if (meta.type.startsWith('image/')) {
             const blob = await readImage(meta, signal);
             if (!signal.aborted) image.value = blob;
@@ -115,7 +125,8 @@ onScopeDispose(() => controller.abort());
     </template>
     <div v-if="error" class="fallback">
       <p>{{ error.message }}</p>
-      <div v-if="error.action==='download'">
+      <div v-if="error.action==='download' || error.action==='media'">
+        <ElButton v-if="error.action==='media'" @click="revision++">重试</ElButton>
         <ElButton v-if="item.action" @click="item.action.run()">{{ item.action.label }}</ElButton>
         <ElButton type="primary" :icon="Download" @click="item.download()">下载</ElButton>
       </div>
@@ -138,10 +149,39 @@ onScopeDispose(() => controller.abort());
   overflow: hidden;
 }
 :global(.preview-dialog > .el-dialog__header) { padding: 0; }
+:global(.preview-dialog:fullscreen > .el-dialog__header) {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 1;
+  background: linear-gradient(to bottom, rgb(0 0 0 / 72%), rgb(0 0 0 / 46%) 55%, transparent);
+  transition: opacity .18s;
+}
+:global(.preview-dialog:fullscreen:has(.dock.hidden:not(:hover)) > .el-dialog__header:not(:hover):not(:focus-within)) {
+  opacity: 0;
+  pointer-events: none;
+}
 :global(.preview-dialog > .el-dialog__body) { flex: 1; min-height: 0; position: relative; }
 .bar { display: flex; align-items: center; padding: 12px 20px; gap: 10px; border-bottom: 1px solid var(--line); }
 .bar strong { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 17px; }
 .bar .el-button { margin: 0; }
+:global(.preview-dialog:fullscreen .bar) {
+  border: 0;
+  color: white;
+  text-shadow: 0 1px 4px black;
+}
+:global(.preview-dialog:fullscreen .bar .el-button) {
+  --el-button-bg-color: rgb(0 0 0 / 32%);
+  --el-button-text-color: white;
+  --el-button-border-color: transparent;
+  --el-fill-color-light: #44526b;
+  --el-fill-color: #52617a;
+  --el-button-hover-bg-color: var(--el-fill-color-light);
+  --el-button-hover-text-color: white;
+  --el-button-hover-border-color: transparent;
+  --el-button-disabled-bg-color: transparent;
+  --el-button-disabled-text-color: rgb(255 255 255 / 55%);
+  --el-button-disabled-border-color: transparent;
+}
 .arrow { width: 1em; margin-left: 6px; }
 .fallback {
   display: grid;

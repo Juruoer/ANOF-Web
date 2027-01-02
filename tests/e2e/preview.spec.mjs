@@ -231,6 +231,13 @@ test('preview audio and video only play on demand, seek, toggle fullscreen and r
   await button(dialog,'播放').click();
   await expect.poll(()=>audio.evaluate(el=>el.currentTime)).toBeGreaterThan(0);
   await button(dialog,'暂停').click();
+  await button(dialog,'切换倍速').click();
+  await expect(audio).toHaveJSProperty('playbackRate',1.25);
+  await dialog.locator('.volume .el-slider__runway').click();
+  await expect.poll(()=>audio.evaluate(el=>el.volume)).toBeLessThan(1);
+  const volume=await audio.evaluate(el=>el.volume);
+  expect(volume).toBeGreaterThan(0);
+  await expect(button(dialog,'静音').locator('svg')).toBeVisible();
   await button(dialog,'静音').click();
   await expect(audio).toHaveJSProperty('muted',true);
   await dialog.locator('.progress .el-slider__runway').click();
@@ -238,6 +245,11 @@ test('preview audio and video only play on demand, seek, toggle fullscreen and r
   const previous=await audio.elementHandle();
   await button(dialog,'下一项').click();
   await expect(movie).toHaveJSProperty('paused',true);
+  await expect(movie).toHaveJSProperty('volume',volume);
+  await expect(movie).toHaveJSProperty('muted',true);
+  await clickTool(dialog,'取消静音');
+  await expect(movie).toHaveJSProperty('muted',false);
+  await expect(movie).toHaveJSProperty('volume',volume);
   expect(await previous.evaluate(el=>el.paused&&!el.hasAttribute('src'))).toBe(true);
   await expect.poll(()=>movie.evaluate(el=>el.videoWidth)).toBe(64);
   await movie.click();
@@ -248,14 +260,34 @@ test('preview audio and video only play on demand, seek, toggle fullscreen and r
   await expect(movie).toHaveJSProperty('playbackRate',1.25);
   await movie.dblclick();
   await expect(button(dialog,'退出全屏')).toBeVisible();
+  const header=dialog.locator('.el-dialog__header');
+  await expect(header).toHaveCSS('background-image',/linear-gradient/);
+  await expect(movie).toHaveJSProperty('clientHeight',await page.evaluate(()=>innerHeight));
+  await expect(header).toHaveCSS('opacity','0',{timeout:6000});
+  await movie.hover();
+  await page.mouse.move(160,28);
+  await expect(header).toHaveCSS('opacity','1');
+  const previousButton=button(header,'上一项');
+  await previousButton.hover();
+  await expect(previousButton).toHaveCSS('background-color','rgb(68, 82, 107)');
+  await expect(previousButton).toHaveCSS('color','rgb(255, 255, 255)');
   await expect(movie).toHaveJSProperty('paused',true);
   await clickTool(dialog,'退出全屏');
   await expect(button(dialog,'全屏')).toBeVisible();
+  await expect(header).toHaveCSS('background-image','none');
   await button(dialog,'播放').click();
   const last=await movie.elementHandle();
   await button(dialog,'返回').click();
   await expect(dialog).toHaveCount(0);
   expect(await last.evaluate(el=>el.paused&&!el.hasAttribute('src'))).toBe(true);
+  await row(page,'a.wav').click();
+  await expect(audio).toHaveJSProperty('volume',volume);
+  await expect(audio).toHaveJSProperty('muted',false);
+  await expect(audio).toHaveJSProperty('playbackRate',1);
+  await button(dialog,'返回').click();
+  await page.reload();
+  await row(page,'a.wav').click();
+  await expect(audio).toHaveJSProperty('volume',1);
 });
 
 test('preview extracts a local ID3 cover without requesting any external artwork',async({page,site})=>{
@@ -295,4 +327,39 @@ test('preview reports concurrency, service and missing file errors without repla
   await expect(dialog.locator('.dock')).toHaveCount(0);
   await button(dialog,'下一项').click();
   await expect(dialog.locator('pre')).toHaveText('next');
+});
+
+test('preview reconnects after controlled media failures at the latest seek and releases pending timers',async({page,site})=>{
+  await prepare(page,site,{'music.wav':silence(20)});
+  await row(page,'music.wav').click();
+  const dialog=page.locator('.preview-dialog'), audio=dialog.locator('audio');
+  await expect(dialog.getByText('00:20')).toBeVisible();
+  await button(dialog,'切换倍速').click();
+  await button(dialog,'播放').click();
+  await expect.poll(()=>audio.evaluate(el=>el.currentTime)).toBeGreaterThan(0);
+  let probes=0;
+  await page.route('**/preview',async route=>{
+    if(route.request().headers().range==='bytes=0-0'){
+      probes++;
+      if(probes===1) return route.fulfill({status:429,body:''});
+    }
+    await route.continue();
+  });
+  // Inject the signal only. The real download-slot test covers the native 429 response.
+  await audio.dispatchEvent('error');
+  await expect(dialog.getByText('正在重新连接…')).toBeVisible();
+  const track=dialog.locator('.progress .el-slider__runway');
+  for(const fraction of [0.2,0.7])
+    await track.click({position:{x:Math.round((await track.boundingBox()).width*fraction),y:2}});
+  await expect(dialog.getByText('正在重新连接…')).toHaveCount(0);
+  expect(probes).toBe(2);
+  await expect.poll(()=>audio.evaluate(el=>el.currentTime)).toBeGreaterThan(13);
+  await expect(audio).toHaveJSProperty('paused',false);
+  await expect(audio).toHaveJSProperty('playbackRate',1.25);
+  await audio.dispatchEvent('error');
+  await expect(dialog.getByText('正在重新连接…')).toBeVisible();
+  await button(dialog,'返回').click();
+  await expect(dialog).toHaveCount(0);
+  await page.waitForTimeout(1000);
+  expect(probes).toBe(2);
 });

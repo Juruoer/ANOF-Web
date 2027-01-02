@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {ID,INSTANCE} from './support.mjs';
-import {previewPath, inspectPreview, readText, readImage, coverPrefix, TEXT_LIMIT, TEXT_CHUNK} from '../../src/preview/api.ts';
+import {previewPath, inspectPreview, previewEnabled, readText, readImage, coverPrefix, TEXT_LIMIT, TEXT_CHUNK} from '../../src/preview/api.ts';
 import {checkImage, ImageError, IMAGE_LIMIT} from '../../src/preview/image.ts';
 import {language, externalLink} from '../../src/preview/format.ts';
 import {previewItem} from '../../src/preview/navigation.ts';
@@ -151,4 +151,102 @@ test('preview bounds image requests and reads at most one cover prefix for eligi
   });
   assert.equal((await coverPrefix({...meta,type:'audio/flac',length:BigInt(bytes.length)},signal)).length,524288);
   assert.equal(mock.mock.callCount(),2);
+});
+
+const utf16={'Content-Type':'text/plain; charset=utf-16'};
+function encoded(text,bigEndian){
+  const bytes=Buffer.from('\uFEFF'+text,'utf16le');
+  return bigEndian?bytes.swap16():bytes;
+}
+
+test('UTF-16 uses one BOM across ranges, keeps inner BOM and stops before a truncated surrogate',async t=>{
+  let bytes;
+  t.mock.method(globalThis,'fetch',async(_,init)=>{
+    if(init.method==='HEAD')return new Response(null,{headers:{...headers(bytes.length),'Content-Type':'Text/Plain; Charset="UTF-16"'}});
+    const [,from,to]=/^bytes=(\d+)-(\d+)$/.exec(init.headers.Range);
+    assert.equal(init.headers['If-Match'],etag);
+    return partial(bytes,Number(from),Number(to)+1,utf16);
+  });
+  const start='文'.repeat(TEXT_CHUNK/2-2)+'😀\uFEFF';
+  for(const be of [false,true]){
+    const prefix=start+'a'.repeat(TEXT_LIMIT/2-2-start.length);
+    for(const text of [start,prefix+'😀']){
+      bytes=encoded(text,be);
+      const meta=await inspectPreview(url,String(bytes.length),signal);
+      assert.equal(meta.charset,'utf-16');
+      const result=await readText(meta,signal);
+      assert.equal(result.truncated,text!==start);
+      assert.equal(result.text===(result.truncated?prefix:text),true);
+    }
+  }
+});
+
+test('UTF-16 rejects missing BOM, UTF-32, odd lengths, bad pairs and a charset change',async t=>{
+  let bytes,params=utf16;
+  const meta={url,type:'text/plain',charset:'utf-16',etag};
+  t.mock.method(globalThis,'fetch',async()=>partial(bytes,0,bytes.length,params));
+  const read=()=>readText({...meta,length:BigInt(bytes.length)},signal);
+  for(bytes of [Buffer.alloc(0),Buffer.from('AB'),Buffer.from([255,254,0,0]),Buffer.from([255,254,65]),
+      encoded('\ud800',false),encoded('\udc00',true),encoded('\ud800a',true)]){
+    await assert.rejects(read(),{code:'INVALID_TEXT'});
+  }
+  bytes=encoded('text',false);
+  for(params of [{},{'Content-Type':'text/plain; charset=utf-16le'},{'Content-Type':'text/plain;charset=utf-16;charset=utf-8'}])
+    await assert.rejects(read(),{kind:'protocol'});
+});
+
+test('UTF-16 full response replaces an earlier range including its byte order',async t=>{
+  const original=encoded('a'.repeat(TEXT_CHUNK/2),false);
+  const replacement=encoded('中'.repeat(TEXT_CHUNK/2),true);
+  let count=0;
+  t.mock.method(globalThis,'fetch',async()=>count++===0?partial(original,0,TEXT_CHUNK,utf16)
+    :new Response(replacement,{headers:{...headers(replacement.length),...utf16}}));
+  const result=await readText({url,type:'text/plain',charset:'utf-16',etag,length:BigInt(original.length)},signal);
+  assert.equal(count,2);
+  assert.equal(result.text==='中'.repeat(TEXT_CHUNK/2),true);
+});
+
+test('QuickTime and UTF-16 require their own capabilities before reading content',async t=>{
+  let type;
+  t.mock.method(globalThis,'fetch',async()=>new Response(null,{headers:{...headers(4),'Content-Type':type}}));
+  const flags={preview:true,preview_utf16:false,preview_quicktime:false};
+  for(const [header,flag] of [['video/quicktime','preview_quicktime'],['text/plain; charset=utf-16','preview_utf16']]){
+    type=header;
+    const meta=await inspectPreview(url,'4',signal);
+    assert.equal(previewEnabled(meta,flags),false);
+    assert.equal(previewEnabled(meta,{...flags,[flag]:true}),true);
+    assert.equal(previewEnabled(meta,{...flags,[flag]:true,preview:false}),false);
+  }
+  for(type of ['text/plain; charset=utf-16be','video/quicktime; charset=utf-16','text/plain; charset=utf-16; x=y'])
+    await assert.rejects(inspectPreview(url,'4',signal),{kind:'protocol'});
+});
+
+test('media probes back off within one shared budget, validate a single byte and stop on refusal',async t=>{
+  const {waitForMedia,retryDelays}=await import('../../src/preview/mediaRecovery.ts');
+  const meta={url,type:'audio/mpeg',length:10n,etag};
+  const delays=[];
+  t.mock.method(globalThis,'setTimeout',(callback,delay)=>{delays.push(delay);queueMicrotask(callback);});
+  const statuses=[429,503,206,401,403,404,412,416];
+  const mock=t.mock.method(globalThis,'fetch',async(path,options)=>{
+    assert.equal(path,url);
+    assert.equal(options.headers.Range,'bytes=0-0');
+    assert.equal(options.headers['If-Match'],etag);
+    const status=statuses.shift()??429;
+    return status===206 ? partial(new Uint8Array(10),0,1,{'Content-Type':meta.type}) : new Response(null,{status});
+  });
+  const budget={attempt:0};
+  await waitForMedia(meta,signal,budget);
+  assert.equal(budget.attempt,3);
+  for(const status of [401,403,404,412,416]) await assert.rejects(waitForMedia(meta,signal,{attempt:0}),{status});
+  delays.length=0;
+  await assert.rejects(waitForMedia(meta,signal,budget),{status:429});
+  assert.equal(delays.length,retryDelays.length-3);
+  delays.forEach((ms,i)=>assert.ok(ms>=retryDelays[i+3]*0.9 && ms<=retryDelays[i+3]*1.1));
+  const count=mock.mock.callCount();
+  await assert.rejects(waitForMedia(meta,signal,budget));
+  const controller=new AbortController();
+  const pending=waitForMedia(meta,controller.signal,{attempt:0});
+  controller.abort();
+  await assert.rejects(pending,{name:'AbortError'});
+  assert.equal(mock.mock.callCount(),count);
 });

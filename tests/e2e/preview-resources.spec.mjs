@@ -1,6 +1,6 @@
 import {release} from 'node:os';
 import {test,expect} from './fixture.mjs';
-import {button,row,prepare,publishFiles,pixel,video,silence} from './preview-data.mjs';
+import {button,row,prepare,publishFiles,pixel,video,silence,movieContainer} from './preview-data.mjs';
 
 const dialog=page=>page.locator('.preview-dialog');
 async function request(page,path,method='GET',body,status=200){
@@ -67,12 +67,12 @@ test('preview one remaining account slot preserves downloads across seek, retry 
     description:'Media HTTP statuses: '+statuses.join(',')+'; ranges='+ranges+'; overlap='+overlap});
   await row(page,'long.wav').click();
   const view=dialog(page);
-  await expect(button(view,'重试')).toBeVisible();
+  await expect(view.getByText('正在重新连接…')).toBeVisible();
+  await expect(button(view,'重试')).toHaveCount(0);
   expect(statuses[0]).toBe(200);
   expect(statuses).toContain(429);
   expect(await page.evaluate(()=>{window.second.abort();return window.discarded;})).toBe(true);
   await downloads(page,1,'released');
-  await button(view,'重试').click();
   await expect(view.getByText('01:00',{exact:true})).toBeVisible().catch(async e=>{
     sample();
     const state=await view.evaluate(el=>{
@@ -134,21 +134,12 @@ async function checkFormats(page,open){
 }
 
 test('preview public files use protected responses and identify disguised content by bytes',async({page,site})=>{
-  const code='int main(void) { return 0; }';
+  const code='int main(void) { return 0; } // 你好😀';
+  const le=Buffer.from('\uFEFF'+code,'utf16le');
   const {nodes}=await prepare(page,site,{
     ...files,'e.jpg':Buffer.from('%PDF-1.7\n\0'),
-    'f.c':Buffer.from(code),'g.c':Buffer.from('\uFEFF'+code,'utf16le')
+    'f.c':Buffer.from(code),'g.c':le,'h.c':Buffer.from(le).swap16()
   },true);
-  // ANOF 0.3.2 rejects UTF-16 at HEAD, before the client decodes any body.
-  const probes=await page.evaluate(async ids=>{
-    const results=[];
-    for(const id of ids){
-      const r=await fetch('/api/v1/nodes/'+id+'/preview',{method:'HEAD'});
-      results.push(r.status);
-    }
-    return results;
-  },[nodes['f.c'],nodes['g.c']]);
-  expect(probes).toEqual([200,415]);
   const response=page.waitForResponse(r=>r.url().endsWith('/preview')&&r.request().method()==='GET');
   await checkFormats(page,()=>row(page,'a.txt').click());
   const result=await response;
@@ -163,6 +154,16 @@ test('preview public files use protected responses and identify disguised conten
   await button(view,'下一项').click();
   await expect(view.getByText('该文件格式暂不支持预览。')).toBeVisible();
   await expect(button(view,'分享')).toHaveCount(0);
+  for(const name of ['f.c','g.c','h.c']){
+    const head=page.waitForResponse(r=>r.url().endsWith('/nodes/'+nodes[name]+'/preview')&&r.request().method()==='HEAD');
+    await button(view,'下一项').click();
+    const meta=await head;
+    expect(meta.status()).toBe(200);
+    expect(meta.headers()['content-type']).toBe(name==='f.c'?'text/plain':'text/plain; charset=utf-16');
+    await expect(view.locator('.bar strong')).toHaveText(name);
+    await expect(view.locator('pre')).toHaveText(code);
+    await expect(view.locator('.syntax-keyword').first()).toHaveText('int');
+  }
 });
 
 // Controlled visibility events, not a real desktop tab switch.
@@ -263,4 +264,47 @@ test('preview rejects a late read during upload and releases media on session lo
   await expect(view).toHaveCount(0);
   await expect(page.locator('.drive')).toHaveCount(0);
   expect(await media.evaluate(el=>el.paused&&!el.hasAttribute('src'))).toBe(true);
+});
+
+test('preview distant media structures load pictures and audio and offer download for undecodable video',async({page,site})=>{
+  const {space}=await prepare(page,site,{'seed.txt':'ok'});
+  await request(page,'admin/spaces/'+space.id+'/quota','PUT',{limit:{bytes:'4194304',nodes:'100'}});
+  const jpeg=Buffer.from(await page.evaluate(()=>document.createElement('canvas').toDataURL('image/jpeg').split(',')[1]),'base64');
+  const photo=Buffer.concat([jpeg.subarray(0,2),Buffer.from([255,225,0x90,2]),Buffer.alloc(0x9000),jpeg.subarray(2)]);
+  const base=silence(),junk=Buffer.alloc(65536+8);
+  junk.write('JUNK');
+  junk.writeUInt32LE(65536,4);
+  const wav=Buffer.concat([base.subarray(0,12),junk,base.subarray(12)]);
+  wav.writeUInt32LE(wav.length-8,4);
+  const tag=Buffer.alloc(65536+10);
+  tag.write('ID3\x03');
+  tag[7]=4;
+  const frame=Buffer.alloc(417);
+  frame.writeUInt32BE(0xfffb9064);
+  const mp3=Buffer.concat([tag,...Array(100).fill(frame)]);
+  const nodes=await publishFiles(page,space,{'cover.jpg':photo,'padded.wav':wav,'tagged.mp3':mp3,
+    'late.mp4':movieContainer('mp42',1024*1024),'camera.mp4':movieContainer('qt  ')});
+  await page.getByRole('menuitem',{name:'刷新页面',exact:true}).click();
+  const view=dialog(page);
+  for(const [name,type] of Object.entries({'cover.jpg':'image/jpeg','padded.wav':'audio/wav','tagged.mp3':'audio/mpeg',
+      'late.mp4':'video/mp4','camera.mp4':'video/quicktime'})){
+    const head=page.waitForResponse(r=>r.url().endsWith('/nodes/'+nodes[name]+'/preview')&&r.request().method()==='HEAD');
+    await row(page,name).click();
+    const meta=await head;
+    expect(meta.status()).toBe(200);
+    expect(meta.headers()['content-type']).toBe(type);
+    if(type==='image/jpeg') await expect(view.locator('img')).toHaveJSProperty('naturalWidth',300);
+    else if(type.startsWith('audio/')){
+      await expect.poll(()=>view.locator('audio').evaluate(el=>el.duration>0)).toBe(true);
+      await button(view,'播放').click();
+      await expect.poll(()=>view.locator('audio').evaluate(el=>el.currentTime)).toBeGreaterThan(0);
+    }else{
+      await expect(button(view,'下载')).toBeVisible();
+      await expect(button(view,'分享')).toBeVisible();
+      await expect(view.locator('video')).toHaveCount(0);
+    }
+    await button(view,'返回').click();
+    await expect(view).toHaveCount(0);
+  }
+  await downloads(page,0,'closed');
 });

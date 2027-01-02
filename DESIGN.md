@@ -10,13 +10,19 @@ Web 是同源浏览器客户端。它把用户的操作转成 HTTP 请求，验�
 
 [ApiClient](src/api/client.ts) 为常规请求保留六个在途名额，其中最多一个写请求。上传正文另按 PATCH 路径占用名额，最多 16 路，同一路径不可并发。准入失败立即返回 busy，请求在 finally 中释放名额。[TransferApi](src/transfer/api.ts) 串行提交上传控制写入，将并行的上传状态读取限制在两路以内，给前台操作和身份核对留下空间。所有写请求都纳入 `waitForMutation`。登出和改密最多等待五秒，这只覆盖浏览器请求退出，不能推断服务器已停止。
 
-ApiClient 只允许 `/api/v1/` 同源相对路径，使用浏览器 Cookie，禁止重定向。请求层不会自动重试。具体的分块退避和状态核对由上传服务处理。非 GET/HEAD 请求带 `X-ANOF-Request: 1`；Origin 由浏览器生成，代码不设置 Authorization。`referrerPolicy: same-origin` 避免某些浏览器发送空 Origin。会话 Cookie 的 HttpOnly 属性意味着 JavaScript 无法读出或自行清除它。
+ApiClient 只允许 `/api/v1/` 同源相对路径，使用浏览器 Cookie，禁止重定向。请求层不会自动重试。上传服务管理分块退避与状态核对，音视频播放器单独处理只读重连。非 GET/HEAD 请求带 `X-ANOF-Request: 1`；Origin 由浏览器生成，代码不设置 Authorization。`referrerPolicy: same-origin` 避免某些浏览器发送空 Origin。会话 Cookie 的 HttpOnly 属性意味着 JavaScript 无法读出或自行清除它。
 
 JSON 请求最多 64 KiB。批量回执最多 64 KiB，注销任务列表最多 128 KiB，其他 JSON 响应最多 512 KiB。读取响应时按实际字节限制容量，并检查声明长度、JSON 媒体类型和 UTF-8；不能只信 Content-Length。解码器校验 ID、实例绑定、状态、修订和字段范围。字节数及修订使用规范十进制字符串和 BigInt，条件写入保留服务器强 ETag 自身的双引号，有版本条件的单项操作通过 `If-Match` 请求头传递。批量操作节点、回收站条目或用户时，在每个目标上携带 `if_match`；批量撤销或删除邀请只传各项的 `invite_id`。
 
 默认请求期限为 15 秒，也包含读取响应正文。HEAD 是只读请求，失败响应可能无正文，只按状态报告，不能捏造 JSON 错误码。写入发生网络错误、5xx、未知提交或无法解码的成功响应时保留“结果未知”；业务拒绝与未知结果分开处理。412 后刷新当前资料，需要用户重新决定；读回匹配值不等于确认前次写入成功。
 
 Vue 模板通过文本插值展示名称、错误和进度。不能把服务器内容插入 HTML，密码、邀请码和会话凭据不得进入 URL、持久状态或诊断。分享链接中的长期令牌只放在片段中，访客页读取后立即清除。
+
+### 服务器能力
+
+[能力查询](src/server/api.ts)与身份引导并行执行，使用独立的 ApiClient 读取 `GET /api/v1/server/info`，省略凭据，响应上限 64 KiB。[解码器](src/server/protocol.ts)要求 API 版本为 v1，已知能力必须为布尔值，缺项视为关闭，忽略未知键。[应用内状态](src/server/store.ts)只在成功后保存能力，失败允许手动重查。能力只决定功能入口，账户和管理员权限仍须分别核对。
+
+普通页面和分享入口共用能力结果。关闭浏览器登录时仍可提供已启用的匿名分享。分享和保存副本分别判断，关闭预览不会阻止进入目录或原生下载。分享令牌在等待能力结果之前已从地址栏移除。
 
 ## 页面入口与刷新
 
@@ -28,8 +34,8 @@ Vue 模板通过文本插值展示名称、错误和进度。不能把服务器�
 | `drive/views` | FilesView 和 TrashView 分别用于文件和回收站。个人与公共路由分别以 `#/private/` 和 `#/public/` 开头，以 `files` 或 `trash` 结尾 |
 | `share/views` | [SharesView](src/share/views/SharesView.vue) 管理 `#/shares`。访客页 [SharedView](src/share/views/SharedView.vue) 由 App 在工作区外单独挂载 |
 | `transfer/views` | 上传历史 `#/transfers`、上传文件 `#/upload` |
-| `setting/views` | 账户资料 `#/account`、修改密码 `#/password`、容量使用 `#/capacity` |
-| `setting/views/admin` | 用户、邀请和资源管理，对应 `#/admin/users`、`#/admin/invites`、`#/admin/resources`。AdminView 管理共享状态、页面刷新和操作确认。UsersView 负责用户操作及注销任务查询，InvitesView 管理邀请创建与邀请码展示，ResourcesView 管理配额弹窗及概况、空间管理、传输管理和分享管理标签页 |
+| `setting/views` | 账户资料 `#/account`、容量使用 `#/capacity`。“登录与安全”包含修改密码 `#/password`、登录管理 `#/sessions` 和安全记录 `#/security` |
+| `setting/views/admin` | 用户、邀请、资源和管理记录，对应 `#/admin/users`、`#/admin/invites`、`#/admin/resources`、`#/admin/audit`。AdminView 管理共享状态、页面刷新和操作确认。UsersView 负责用户操作及注销任务查询，InvitesView 管理邀请创建与邀请码展示，ResourcesView 管理配额弹窗及概况、空间管理、存储统计、传输管理和分享管理标签页 |
 
 侧栏发出刷新事件，App 交给工作区刷新当前页面。文件页重新读取当前目录或查询，管理页重读当前管理资料；刷新期间保留应用会话和上传服务。工作区在原生事件捕获阶段检查身份准入。弹出菜单可挂在工作区以外，因此行命令执行时也检查当前身份，请求层再验证一次。
 
@@ -57,7 +63,7 @@ Vue 模板通过文本插值展示名称、错误和进度。不能把服务器�
 
 ## 身份变化与视图寿命
 
-[IdentityStore](src/auth/store.ts) 只有在 GET me 验证完成后才绑定 origin、instance_id 和 user_id。登录响应不替代这次身份核对，注册也不复用提交的密码自动登录。登录按状态及错误码区分 401 `INVALID_CREDENTIALS` 和 403 `ACCOUNT_DISABLED`。登录失败不触发受保护页面的会话失效处理。普通业务 401 使本地身份失效。
+[IdentityStore](src/auth/store.ts) 只有在 GET me 验证完成后才绑定 origin、instance_id 和 user_id。登录响应不替代这次身份核对，注册也不复用提交的密码自动登录。登录按状态及错误码区分 401 `INVALID_CREDENTIALS`、403 `ACCOUNT_DISABLED` 和 409 `SESSION_LIMIT_REACHED`。登录失败不触发受保护页面的会话失效处理。普通业务 401 使本地身份失效。
 
 IdentityStore 分开保存最后确认的身份和 verification（pending/verified/failed）。复验开始时不清空身份快照，而是取消旧读取、关闭请求准入；只有 authenticated 且 verified 才允许普通受保护请求。身份查询与受控登录、注册、登出、改密有各自入口，不能借复验状态绕过认证。重复自动事件合并为当前一次核对；若 pagehide 已作废在途核对，页面恢复合并一个后续读取。临时失败保持门控并提供显式重核入口。
 
@@ -68,6 +74,22 @@ ApiClient 的请求代次检查同时覆盖读写：复验前发出的旧读取�
 `visibilitychange` 回到可见状态及持久 `pageshow` 会自动复验正常登录身份，`pagehide` 暂停本地工作并将身份置为待核实，保留页面草稿。但登出后自动恢复门控关闭：即使 DELETE 未获确认、Cookie 仍有效，也不会因这些自动事件恢复视图或重发 DELETE。用户主动核对或登录成功才重新开放门控。完整 reload 建立新的 store，仍会重新引导身份。
 
 登出和改密先停止受保护视图中的工作，再有限等待写槽退出。取消本地请求不是服务端回滚；身份恢复也不会自动重启上传。
+
+### 登录管理与历史记录
+
+[登录管理](src/setting/views/SessionsView.vue)通过[会话接口](src/setting/sessions.ts)读取 `GET /api/v1/auth/sessions`，要求 ID 唯一且恰有一条当前 Cookie 登录。有效登录最多 128 条，调低上限后实际条数可能暂时超过新上限。当前登录走全局登出流程，其他单项使用 `DELETE /api/v1/auth/sessions/{session_id}`，退出其他所有登录使用 `POST /api/v1/auth/sessions/revoke-others`。写入后重读列表，404 或结果未知时不自动补发。新登录可能发生在两次读取之间。
+
+[安全记录与管理记录](src/setting/components/ActivityList.vue)复用筛选、列表和详情。个人、指定成员与管理记录分别读取 `users/me/security-events`、`admin/users/{id}/security-events` 和 `admin/audit-events`。[解码器](src/setting/activity.ts)按事件类型校验详情和筛选范围，不补查名称或恢复已脱敏的来源。日期转换为本地开始日零点至结束日次日零点的 UTC 半开区间。事件以 ID 区分，管理记录的用户筛选匹配操作者或目标用户。
+
+[分页状态](src/setting/useActivity.ts)区分筛选草稿与已提交条件。刷新沿用已提交条件返回首页。续页收到 400 `INVALID_ARGUMENT` 时丢弃旧游标并只重查一次首页。切换目标、关闭对话框或离开页面都会取消旧读取。查询超限时由用户缩小范围。
+
+### 存储统计
+
+[统计标签页](src/setting/components/StorageStatistics.vue)只在打开和手动刷新时查询 `GET /api/v1/admin/storage/statistics`，与概况的运行数据轮询分开。切走时终止读取并释放快照。查询超限时保留请求 ID，不把缺失数据替换成零。预算编辑沿用独立的存储资源及 ETag。
+
+[统计校验](src/setting/statistics.ts)用 BigInt 汇总正常文件和回收站。文件数应等于唯一对象数加额外引用数，逻辑总量应等于唯一原文大小加节省量。待回收、隔离和不可用量分别受保留量约束。不同采样时间的数据不交叉相减。
+
+### 邀请与注销
 
 [邀请管理](src/setting/views/admin/InvitesView.vue) 在创建成功后直接显示返回的邀请码。列表只含元信息。点击“查看邀请码”后，客户端单独请求原码，校验邀请 ID 后更新对应行。已撤销、已过期和次数用尽的邀请仍可查看。收到 404 时刷新列表。
 
@@ -110,12 +132,14 @@ ApiClient 的请求代次检查同时覆盖读写：复验前发出的旧读取�
 
 [预览导航](src/preview/navigation.ts) 保存打开时的列表顺序、分页游标和读取函数。查找相邻文件时跳过目录和不可预览的历史行，必要时继续请求相邻页，最多缓存五页元数据。切换文件才请求正文，退出时让原表格回到最后显示的文件所在页。[上传历史](src/transfer/views/UploadHistoryView.vue) 和下载共用资格判断，打开每一项前再核对结果节点、空间和 SHA-256。单文件分享没有相邻项。
 
-[预览对话框](src/preview/components/PreviewDialog.vue) 先对普通或分享节点的 `/preview` 发 HEAD。[读取层](src/preview/api.ts) 校验类型白名单、原文件长度、inline 和强 ETag。文本按 256 KiB、图片按 1 MiB 分段，请求携带 Range 和 If-Match。206 必须匹配区间、长度、类型和版本。收到合法的完整 200 时从零开始读取，到预览上限后取消剩余正文。415 或解码不支持时提供原生下载，429 和临时错误由用户重试，文件失效时返回列表。附件端点仍只用于下载。
+[预览对话框](src/preview/components/PreviewDialog.vue) 先对普通或分享节点的 `/preview` 发 HEAD。[读取层](src/preview/api.ts) 校验类型白名单、原文件长度、inline 和强 ETag。文本按 256 KiB、图片按 1 MiB 分段，请求携带 Range 和 If-Match。206 必须匹配区间、长度、类型和版本。收到合法的完整 200 时从零开始读取，到预览上限后取消剩余正文。415 或解码不支持时提供原生下载，文本和图片的临时读取错误由用户重试，文件失效时返回列表。附件端点仍只用于下载。
 
 ### 文本、图片和播放
 
-- 文本严格按 UTF-8 解码，截断时保留完整字符。行号及源码高亮最多处理 12,000 行。[格式化 Worker](src/preview/format.worker.ts) 按需加载 PrismJS 语法，Marked 仅生成词法单元。Vue 只构造允许的元素和文本，源码 HTML 不执行，不加载外部图片。链接仅允许无内嵌凭据的绝对 HTTP(S) 地址。单一语法模块加载失败时保留代码原文。超过解析预算或四秒期限时保留源码。
+- 文本默认严格解码 UTF-8。收到 `text/plain; charset=utf-16` 时要求服务器已启用该能力，原文为偶数字节且有 LE 或 BE 字节序标记。先合并分段再解码，最多读取 2 MiB，截断时丢弃不完整的末尾字符。行号及源码高亮最多处理 12,000 行。[格式化 Worker](src/preview/format.worker.ts) 按需加载 PrismJS 语法，Marked 仅生成词法单元。Vue 只构造允许的元素和文本，源码 HTML 不执行，不加载外部图片。链接仅允许无内嵌凭据的绝对 HTTP(S) 地址。单一语法模块加载失败时保留代码原文。超过解析预算或四秒期限时保留源码。
 - [图片检查](src/preview/image.ts) 在解码前检查文件长度、画布及动画累计像素。音视频由原生媒体元素按需读取，预加载策略为 metadata。[封面读取](src/preview/useCover.ts) 只为 MPEG 音频尝试前 32 KiB，为 FLAC 和 MP4 音频尝试前 512 KiB。[封面 Worker](src/preview/cover.worker.ts) 使用 jsmediatags 解析本地片段，限制内嵌 JPEG 或 PNG 在 512 KiB 和 400 万像素内，失败时显示 CSS 绘制的唱片。
+- [播放器](src/preview/components/MediaPreview.vue)在当前文档内共用音量与静音状态，不持久化。倍速按文件重置。视频通过预览对话框进入浏览器全屏，顶部渐变层和工具栏悬浮在视频上方。
+- 连续提交的跳转合并 200 毫秒。原生媒体错误事件无法直接说明 HTTP 状态。遇到可能恢复的加载错误，[重连逻辑](src/preview/mediaRecovery.ts)通过带原 ETag 的单字节 Range 核对正文准入。HEAD 不占下载名额，探测成功也不保证后续媒体请求获准。429、503、网络错误及超时按 0.75、1.5、3、6、12、12 秒退避，加入上下 10% 抖动。重载共用次数，正常播放推进约 5 秒后重置。保留最新跳转位置、播放意图和倍速。明确解码失败、访问失效或版本变化时停止，禁止自动改用附件读取。
 - 切换文件、关闭或失去访问资格时中止读取，清理 Worker、对象 URL 和媒体源。页面重新可见时临时禁用操作，分享页还会核对分享根及当前文件。复验通过后保留播放器，账户变化或访问失效时撤下预览。暂停播放后浏览器仍可能缓冲，拖动进度时新旧请求可能重叠。
 
 ## 传输策略与资源管理

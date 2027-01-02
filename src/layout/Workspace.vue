@@ -9,6 +9,9 @@ import SharesView from '../share/views/SharesView.vue';
 import FilesView from '../drive/views/FilesView.vue';
 import TrashView from '../drive/views/TrashView.vue';
 import ProfileView from '../setting/views/ProfileView.vue';
+import SecurityView from '../setting/views/SecurityView.vue';
+import AuditView from '../setting/views/admin/AuditView.vue';
+import SessionsView from '../setting/views/SessionsView.vue';
 import PasswordView from '../setting/views/PasswordView.vue';
 import CapacityView from '../setting/views/CapacityView.vue';
 import UsersView from '../setting/views/admin/UsersView.vue';
@@ -38,6 +41,9 @@ const pageTitles = {
     upload: '上传文件',
     account: '账户资料',
     password: '修改密码',
+    sessions: '登录管理',
+    security: '安全记录',
+    'admin/audit': '管理记录',
     capacity: '容量使用',
     'admin/users': '用户管理',
     'admin/invites': '邀请管理',
@@ -99,35 +105,47 @@ function guard(event: Event) {
             @click="emit('logout')">再次发起登出
     </button>
     <main ref="content" class="workspace-content" :aria-busy="app.blocked">
-      <section v-if="route && (!section || app.admin)"
+      <section v-if="app.capabilities && route && (!section || app.admin)"
                :key="app.state.epoch + '|' + (drive ? 'drive' : app.page?.route)" aria-labelledby="page-title">
         <h2 id="page-title">{{ pageTitles[route] }}</h2>
-        <LoginView v-if="route==='login'" :store="app.identity"/>
+        <div v-if="(route==='login' || route==='register') && !app.capabilities.cookie_login" role="alert">
+          此服务器未启用浏览器登录。
+        </div>
+        <div v-else-if="route==='shares' && !app.capabilities.sharing" role="alert">此服务器未启用分享。</div>
+        <LoginView v-else-if="route==='login'" :store="app.identity"/>
         <RegisterView v-else-if="route==='register'" :store="app.identity"/>
         <FilesView v-else-if="(route==='private/files' || route==='public/files') && files && app.upload"
-                   :context="files" :transfers="app.upload" :blocked="app.blocked"
+                   :capabilities="app.capabilities" :context="files" :transfers="app.upload" :blocked="app.blocked"
                    :verification-failed="app.state.verification==='failed'"/>
         <TrashView v-else-if="(route==='private/trash' || route==='public/trash') && files" :context="files"/>
         <SharesView v-else-if="route==='shares' && app.drive" ref="currentView"
                     :client="app.drive.client" :blocked="app.blocked"/>
         <UploadHistoryView v-else-if="route==='transfers' && app.drive && app.upload" ref="currentView"
-                           :drive="app.drive" :store="app.upload" :blocked="app.blocked"
+                           :capabilities="app.capabilities" :drive="app.drive" :store="app.upload" :blocked="app.blocked"
                            :verification-failed="app.state.verification==='failed'"/>
         <UploadView v-else-if="route==='upload' && app.drive && app.upload" ref="currentView"
                     :drive="app.drive" :store="app.upload"/>
         <ProfileView ref="currentView" v-else-if="route==='account'" :store="app.identity"/>
         <PasswordView v-else-if="route==='password'" :store="app.identity"/>
+        <div v-else-if="route==='sessions' && !app.capabilities.session_management" role="alert">此服务器未启用登录管理。</div>
+        <SessionsView v-else-if="route==='sessions'" ref="currentView" :client="app.identity.api"
+                      :blocked="app.blocked" @logout="emit('logout')"/>
         <CapacityView v-else-if="route==='capacity' && app.drive" ref="currentView"
                       :api="app.drive" @quota="app.quota=$event"/>
-        <AdminView v-else-if="section && app.admin" ref="currentView" :section="section" :api="app.admin">
+        <div v-else-if="route==='security' && !app.capabilities.security_events" role="alert">此服务器未启用安全记录。</div>
+        <SecurityView v-else-if="route==='security'" ref="currentView" :client="app.identity.api" :blocked="app.blocked"/>
+        <div v-else-if="section==='audit' && !app.capabilities.admin_audit_events" role="alert">此服务器未启用管理记录。</div>
+        <AuditView v-else-if="section==='audit' && app.admin" ref="currentView" :api="app.admin" :blocked="app.blocked"/>
+        <AdminView v-else-if="section && section!=='audit' && app.admin" ref="currentView" :section="section" :api="app.admin">
           <template #users="bindings">
-            <UsersView v-bind="bindings"/>
+            <UsersView v-bind="bindings" :security-enabled="app.capabilities.security_events" :blocked="app.blocked"/>
           </template>
           <template #invites="bindings">
             <InvitesView v-bind="bindings"/>
           </template>
           <template #resources="bindings">
-            <ResourcesView v-bind="bindings" :blocked="app.blocked"/>
+            <ResourcesView v-bind="bindings" :statistics-enabled="app.capabilities.storage_statistics"
+                           :sharing-enabled="app.capabilities.sharing" :blocked="app.blocked"/>
           </template>
         </AdminView>
       </section>

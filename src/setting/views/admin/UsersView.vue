@@ -3,6 +3,8 @@ import Placeholder from '../../../components/skeleton/Placeholder.vue';
 import ResourcesDialog from '../../components/ResourcesDialog.vue';
 import DataTable from '../../../components/DataTable.vue';
 import {ElButton} from 'element-plus';
+import ActivityList from '../../components/ActivityList.vue';
+import Dialog from '../../../components/Dialog.vue';
 import DeletionTasksDialog from '../../components/DeletionTasksDialog.vue';
 import {computed, onBeforeUnmount, ref, shallowRef} from 'vue';
 import DeletionDialog from '../../components/DeletionDialog.vue';
@@ -14,7 +16,8 @@ import type {AdminPageContext} from '../../page.ts';
 import {cursorPagination, dateText, type TableOptions} from '../../../components/table.ts';
 import type {User} from '../../../auth/protocol.ts';
 
-const {context} = defineProps<{ context: AdminPageContext }>();
+const {context, securityEnabled, blocked} = defineProps<{ context: AdminPageContext; securityEnabled: boolean; blocked: boolean }>();
+const securityTarget = shallowRef<{user: string}>();
 const {s, confirm, isAlive} = context;
 
 const resourceUser = shallowRef<User>();
@@ -112,7 +115,9 @@ const users = computed<TableOptions<User>>(() => ({
     }, {
         label: '注销用户', run: () => void openDeletion([u], false),
         disabled: u.role === 'administrator', reason: '管理员账户不能注销。'
-    }],
+    }, ...(securityEnabled ? [{
+        label: '安全记录', run: () => { securityTarget.value = {user: u.id}; }
+    }] : [])],
     bulk: [{label: '注销用户', run: items => void openDeletion(items, true)}, {
         label: '禁用所选用户',
         run: items => confirm('禁用所选用户', `依次处理 ${items.length} 个账户；管理员不可禁用，各项独立生效。`, '确认禁用用户', () => s.value.disableSelected(items))
@@ -123,6 +128,13 @@ const users = computed<TableOptions<User>>(() => ({
 <template>
   <ElButton v-if="!s.error" link type="primary" @click="viewingTasks=true">查看正在注销的用户</ElButton>
   <DataTable v-if="!s.error" :options="users" :loading="s.loading && !s.refreshing" :refreshing="s.refreshing || s.writing"/>
+  <Dialog v-if="securityTarget && securityEnabled" :model-value="true" title="安全记录" @update:model-value="securityTarget=undefined">
+    <div class="security-events">
+      <p>用户 ID：{{ securityTarget.user }}</p>
+      <ActivityList :key="securityTarget.user" :scope="securityTarget" :client="s.api.client" :blocked="blocked"/>
+    </div>
+    <template #footer><ElButton @click="securityTarget=undefined">关闭</ElButton></template>
+  </Dialog>
   <ResourcesDialog v-if="resourceUser" :api="s.api" :user="resourceUser" @close="resourceUser=undefined"/>
   <DeletionTasksDialog v-if="viewingTasks" :api="s.api" @close="viewingTasks=false"/>
   <DeletionDialog v-if="deletion || preparing" title="注销用户" password-label="管理员当前密码"
@@ -134,3 +146,7 @@ const users = computed<TableOptions<User>>(() => ({
     </template>
   </DeletionDialog>
 </template>
+
+<style scoped>
+.security-events { width: min(68rem, calc(100vw - 5rem)); }
+</style>

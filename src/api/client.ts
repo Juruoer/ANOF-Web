@@ -154,7 +154,7 @@ export class ApiClient {
                 method,
                 headers, ...(body === undefined ? {} : {body}),
                 // same-origin 模式配合 no-referrer 会使部分浏览器发送 Origin: null。
-                credentials: 'same-origin',
+                credentials: path === '/api/v1/server/info' && method === 'GET' ? 'omit' : 'same-origin',
                 mode: 'same-origin',
                 referrerPolicy: 'same-origin',
                 cache: 'no-store',
@@ -172,7 +172,7 @@ export class ApiClient {
                 const error = object(raw.error);
                 const code = text(error.code, 80, 1);
                 text(error.message, 4096);
-                id(error.request_id);
+                const requestId = id(error.request_id);
                 const details = object(error.details);
                 let sharerMaskedName: string | undefined;
                 if (method === 'POST' && path.endsWith('/access') && response.status === 403 && code === 'SHARE_PASSWORD_REQUIRED') {
@@ -188,7 +188,7 @@ export class ApiClient {
                 if (epoch !== this.#epoch) throw new ApiError(writing ? 'unknown' : 'stale');
                 controller.signal.throwIfAborted();
                 if (response.status === 401 && code === 'UNAUTHENTICATED' && options.identity !== false && epoch === this.#epoch) this.onUnauthenticated();
-                throw new ApiError(writing && (response.status >= 500 || code === 'COMMIT_OUTCOME_UNKNOWN') ? 'unknown' : 'rejected', response.status, code, reason, sharerMaskedName);
+                throw new ApiError(writing && (response.status >= 500 || code === 'COMMIT_OUTCOME_UNKNOWN') ? 'unknown' : 'rejected', response.status, code, reason, sharerMaskedName, requestId);
             }
             if (!(typeof options.status === 'number' ? [options.status] : options.status).includes(response.status)) return invalid();
             const value: unknown = response.status === 204 || method === 'HEAD' ? undefined : await readJson(response, controller.signal, options.responseLimit);

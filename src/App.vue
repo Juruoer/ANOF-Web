@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import {ElButton} from 'element-plus';
 import {notify} from './components/notifications.ts';
 import {onMounted, proxyRefs, ref, shallowRef, watch} from 'vue';
 import Topbar from './layout/Topbar.vue';
@@ -64,11 +65,18 @@ async function logout() {
 
 <template>
   <h1 v-if="!app" id="app-title">ANOF</h1>
+  <main v-else-if="app.serverFailure">
+    <p role="alert">{{ app.serverFailure }}</p>
+    <ElButton @click="app.checkServer()">重新查询</ElButton>
+  </main>
+  <Placeholder v-else-if="!app.capabilities" :lines="3"/>
   <template v-else-if="app.guest">
-    <Placeholder v-if="app.state.phase==='checking' || app.checkingGuest" :lines="3"/>
-    <SharedView v-else :entry="app.guest" :epoch="app.state.epoch"
+    <main v-if="!app.capabilities.sharing" role="alert">此服务器未启用分享。</main>
+    <Placeholder v-else-if="app.state.phase==='checking' || app.checkingGuest" :lines="3"/>
+    <SharedView v-else :capabilities="app.capabilities" :entry="app.guest" :epoch="app.state.epoch"
                 :display-name="app.blocked ? undefined : app.state.user?.display_name"
                 :drive="app.drive" :blocked="app.blocked" :refresh-identity="refreshGuestIdentity"
+                @unauthorized="app.state.user && app.identity.invalidate('会话已失效，请重新登录。')"
                 @quota="app.quota=$event"/>
   </template>
   <template v-else>
@@ -77,7 +85,7 @@ async function logout() {
       <Topbar :key="app.state.epoch" :authenticated="app.state.phase==='authenticated'"
               :route="app.route ?? 'unknown'"
               :blocked="app.blocked" :quota="app.quota" @search="search"/>
-      <Sidebar :key="app.state.epoch + '|' + app.route" :authenticated="app.state.phase==='authenticated'"
+      <Sidebar :capabilities="app.capabilities" :key="app.state.epoch + '|' + app.route" :authenticated="app.state.phase==='authenticated'"
                :route="app.route ?? 'unknown'"
                :refresh-disabled="workspace?.refreshDisabled ?? true" :refreshing="refreshing"
                @refresh="refreshPage"

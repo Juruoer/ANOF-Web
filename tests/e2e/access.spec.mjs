@@ -1,4 +1,4 @@
-import {publishFiles} from './preview-data.mjs';
+import {movieContainer,publishFiles} from './preview-data.mjs';
 import {release} from 'node:os';
 import {readFile} from 'node:fs/promises';
 import {test,expect,login,notice} from './fixture.mjs';
@@ -481,4 +481,73 @@ test('preview crosses real search pages in server order and restores the final t
   await expect(button(drive,'下一页')).toBeDisabled();
   await button(drive,'上一页').click();
   await expect(button(drive,'preview-b.txt')).toBeVisible();
+});
+
+test('anonymous sharing remains available without cookie login, preview or save capabilities',async({page,site})=>{
+  const {space,create}=await setup(page,site);
+  const link=await create(await upload(page,space));
+  const guest=await (await site.context()).newPage();
+  await guest.route('**/api/v1/server/info',route=>route.fulfill({json:{
+    api_version:'v1',capabilities:{sharing:true,cookie_login:false,preview:false,share_save:false}
+  }}));
+  expect(await enter(guest,link)).toBe(200);
+  await expect(guest.getByRole('heading',{name})).toBeVisible();
+  await expect(button(guest,'下载')).toBeEnabled();
+  await expect(button(guest,name)).toHaveCount(0);
+  await expect(button(guest,saveLabel)).toHaveCount(0);
+  await guest.goto(site.origin+'/#/login');
+  await expect(guest.getByRole('alert')).toContainText('此服务器未启用浏览器登录');
+  await expect(guest.getByLabel('登录名')).toHaveCount(0);
+});
+
+test('shared preview decodes UTF-16 Markdown and retains save and download on QuickTime failure',async({page,site})=>{
+  const {space,directory,create}=await setup(page,site);
+  const folder=await directory('Shared preview');
+  const nodes=await publishFiles(page,{...space,root_node_id:folder},{
+    'a.md':Buffer.from('\uFEFF# 标题😀','utf16le').swap16(),
+    'b.mp4':movieContainer('qt  ')
+  });
+  const link=await create(folder);
+  const guest=await (await site.context()).newPage();
+  expect(await enter(guest,link)).toBe(200);
+  const previewResponses=[];
+  guest.on('response',response=>{
+    if(response.url().endsWith('/nodes/'+nodes['a.md']+'/preview'))
+      previewResponses.push({method:response.request().method(),status:response.status(),ageMs:Date.now()-link.created});
+  });
+  await button(guest,'a.md').click();
+  const dialog=guest.locator('.preview-dialog');
+  try {
+    await expect(dialog.locator('pre')).toHaveText('# 标题😀');
+    expect(previewResponses.map(r=>r.method+' '+r.status)).toEqual(['HEAD 200','GET 206']);
+  } catch(error) {
+    test.info().annotations.push({type:'safe-failure',description:'Shared text preview: '+JSON.stringify(previewResponses)});
+    throw error;
+  }
+  await button(dialog,'渲染').click();
+  await expect(dialog.locator('article h1')).toHaveText('标题😀');
+  const head=guest.waitForResponse(r=>r.url().endsWith('/shared/'+link.id+'/nodes/'+nodes['b.mp4']+'/preview')&&r.request().method()==='HEAD');
+  await button(dialog,'下一项').click();
+  expect((await head).headers()['content-type']).toBe('video/quicktime');
+  await expect(button(dialog,'下载')).toBeVisible();
+  await expect(button(dialog,saveLabel)).toBeVisible();
+  expect((await request(page,'shares/'+link.id)).body.download_count).toBe('0');
+});
+
+test('session management revocation clears a signed-in share viewer on the next share request',async({page,site})=>{
+  const {create,directory}=await setup(page,site);
+  const link=await create(await directory('Shared'));
+  const viewer=await (await site.context()).newPage();
+  await login(viewer,site.origin);
+  expect(await enter(viewer,link)).toBe(200);
+  await expect(viewer.getByText('Administrator 已登录')).toBeVisible();
+  // The account header appears before the initial directory read. Revoke only after that read.
+  await expect(button(viewer,'刷新分享')).toBeEnabled();
+  await request(page,'auth/sessions/revoke-others','POST',undefined,undefined,204);
+  const rejected=viewer.waitForResponse(r=>r.url().endsWith('/shared/'+link.id));
+  await button(viewer,'刷新分享').click();
+  expect((await rejected).status()).toBe(401);
+  await expect(viewer.getByRole('alert')).toContainText('账户会话已失效');
+  await expect(viewer.getByText('Administrator 已登录')).toHaveCount(0);
+  await expect(viewer.getByRole('link',{name:'登录',exact:true})).toBeVisible();
 });

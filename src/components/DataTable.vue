@@ -115,7 +115,7 @@ function sort({prop, order}: {
       <ElButton :disabled="!options.pagination.hasPrevious" @click="options.pagination.previousPage()">上一页
       </ElButton>
       <ElButton :disabled="!options.pagination.hasNext" @click="options.pagination.nextPage()">下一页</ElButton>
-      <span>每页最多 {{ DEFAULT_PAGE_SIZE }} 项</span>
+      <span>每页最多 {{ options.pagination.pageSize ?? DEFAULT_PAGE_SIZE }} 项</span>
     </nav>
   </div>
 </template>

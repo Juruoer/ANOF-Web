@@ -1,18 +1,34 @@
 import {decimal, id, invalid} from '../api/decode.ts';
 import {checkImage, ImageError, IMAGE_LIMIT} from './image.ts';
 import {ApiError} from '../api/errors.ts';
+import type {Capabilities} from '../server/protocol.ts';
 
 export const TEXT_LIMIT = 2 * 1024 * 1024;
 export const TEXT_CHUNK = 256 * 1024;
 const formats = new Set(['text/plain', 'image/jpeg', 'image/png', 'image/gif', 'image/webp',
-    'audio/mpeg', 'audio/wav', 'audio/flac', 'audio/ogg', 'audio/mp4', 'video/mp4', 'video/webm']);
+    'audio/mpeg', 'audio/wav', 'audio/flac', 'audio/ogg', 'audio/mp4', 'video/mp4', 'video/webm', 'video/quicktime']);
 
 export function previewPath(node: string, share?: string) {
     const scope = share === undefined ? '' : '/shared/' + id(share);
     return '/api/v1' + scope + '/nodes/' + id(node) + '/preview';
 }
 
-export type Preview = {url: string; type: string; length: bigint; etag: string};
+type Format = {type: string; charset?: 'utf-16'};
+export type Preview = Format & {url: string; length: bigint; etag: string};
+
+function format(headers: Headers): Format {
+    const raw = headers.get('Content-Type')?.toLowerCase();
+    if (!raw) return invalid();
+    if (formats.has(raw)) return {type: raw};
+    if (/^text\/plain[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-16|"utf-16")$/u.test(raw))
+        return {type: 'text/plain', charset: 'utf-16'};
+    return invalid();
+}
+
+export function previewEnabled(meta: Preview, capabilities: Capabilities) {
+    return capabilities.preview && (!meta.charset || capabilities.preview_utf16)
+        && (meta.type !== 'video/quicktime' || capabilities.preview_quicktime);
+}
 
 async function request(url: string, signal: AbortSignal, headers?: Record<string, string>) {
     const response = await fetch(url, {
@@ -30,10 +46,10 @@ async function request(url: string, signal: AbortSignal, headers?: Record<string
 export async function inspectPreview(url: string, size: string, signal: AbortSignal): Promise<Preview> {
     const {headers, status} = await request(url, signal);
     signal.throwIfAborted();
-    const type = headers.get('Content-Type'), etag = headers.get('ETag');
-    if (status !== 200 || !type || !formats.has(type) || !etag || !/^"sha256-[a-f0-9]{64}"$/u.test(etag) ||
+    const etag = headers.get('ETag');
+    if (status !== 200 || !etag || !/^"sha256-[a-f0-9]{64}"$/u.test(etag) ||
         headers.get('Content-Disposition') !== 'inline' || headers.get('Content-Length') !== size) return invalid();
-    return {url, type, length: BigInt(decimal(size, 1099511627776n)), etag};
+    return {url, ...format(headers), length: BigInt(decimal(size, 1099511627776n)), etag};
 }
 
 // The buffer is bounded even if a proxy ignores Range. A full response replaces any prior prefix.
@@ -51,7 +67,8 @@ async function readPrefix(meta: Preview, limit: number, chunk: number, signal: A
         const reader = response.body?.getReader();
         if (!reader) return invalid();
         try {
-            if (headers.get('ETag') !== meta.etag || headers.get('Content-Type') !== meta.type ||
+            const {type, charset} = format(headers);
+            if (headers.get('ETag') !== meta.etag || type !== meta.type || charset !== meta.charset ||
                 headers.get('Content-Disposition') !== 'inline') return invalid();
             if (status === 206) {
                 if (headers.get('Content-Range') !== `bytes ${offset}-${end - 1}/${meta.length}` ||
@@ -88,6 +105,12 @@ export async function readImage(meta: Preview, signal: AbortSignal) {
     return new Blob([bytes], {type: meta.type});
 }
 
+// HEAD does not participate in download admission. Check one byte with the original validator.
+export async function probeMedia(meta: Preview, signal: AbortSignal) {
+    if (!meta.type.startsWith('audio/') && !meta.type.startsWith('video/')) return invalid();
+    await readPrefix(meta, 1, 1, signal);
+}
+
 export async function coverPrefix(meta: Preview, signal: AbortSignal) {
     if (!['audio/flac', 'audio/mpeg', 'audio/mp4'].includes(meta.type)) return;
     const limit = meta.type === 'audio/mpeg' ? 32768 : 512 * 1024;
@@ -96,10 +119,18 @@ export async function coverPrefix(meta: Preview, signal: AbortSignal) {
 
 export async function readText(meta: Preview, signal: AbortSignal) {
     if (meta.type !== 'text/plain') return invalid();
+    if (meta.charset && (meta.length < 2n || meta.length % 2n !== 0n))
+        throw new ApiError('protocol', 0, 'INVALID_TEXT');
     const {bytes, truncated} = await readPrefix(meta, TEXT_LIMIT, TEXT_CHUNK, signal);
+    let encoding = 'utf-8';
+    if (meta.charset === 'utf-16') {
+        if (bytes[0] === 0xff && bytes[1] === 0xfe && !(bytes[2] === 0 && bytes[3] === 0)) encoding = 'utf-16le';
+        else if (bytes[0] === 0xfe && bytes[1] === 0xff) encoding = 'utf-16be';
+        else throw new ApiError('protocol', 0, 'INVALID_TEXT');
+    }
     // One decode across all ranges. Do not flush an incomplete character at the preview boundary.
     try {
-        return {text: new TextDecoder('utf-8', {fatal: true}).decode(bytes, {stream: truncated}), truncated};
+        return {text: new TextDecoder(encoding, {fatal: true}).decode(bytes, {stream: truncated}), truncated};
     } catch {
         throw new ApiError('protocol', 0, 'INVALID_TEXT');
     }

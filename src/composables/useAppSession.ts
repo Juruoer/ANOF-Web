@@ -1,5 +1,6 @@
 import {computed, onScopeDispose, ref, shallowRef} from 'vue';
 import {readSharedEntry, type SharedEntry} from '../share/access.ts';
+import {useServerInfo} from '../server/store.ts';
 import {ApiClient} from '../api/client.ts';
 import {ACCOUNT_DISABLED, IdentityStore, INVALID_CREDENTIALS} from '../auth/store.ts';
 import {setProtectedAdmission} from '../auth/protected.ts';
@@ -12,6 +13,7 @@ import {clearNotifications, notify} from '../components/notifications.ts';
 import {adminSection, parseRoute, type Route} from '../router.ts';
 
 export function useAppSession(initial: SharedEntry | null) {
+    const server = useServerInfo(location.origin);
     const guest = shallowRef(initial);
     const checkingGuest = ref(false);
     const api = new ApiClient(location.origin);
@@ -124,5 +126,5 @@ export function useAppSession(initial: SharedEntry | null) {
     });
     update();
     void identity.refreshAutomatically();
-    return {guest, checkingGuest, identity, state, blocked, route, page, quota, drive, admin, upload};
+    return {...server, guest, checkingGuest, identity, state, blocked, route, page, quota, drive, admin, upload};
 }

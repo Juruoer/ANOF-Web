@@ -4,6 +4,7 @@ import Dialog from '../../components/Dialog.vue';
 import UploadDialog from '../../components/upload/UploadDialog.vue';
 import {ElButton, ElProgress} from 'element-plus';
 import {downloadFile} from '../../drive/download.ts';
+import type {Capabilities} from '../../server/protocol.ts';
 import FileName from '../../preview/components/FileName.vue';
 import PreviewDialog from '../../preview/components/PreviewDialog.vue';
 import {previewItem, type PreviewItem} from '../../preview/navigation.ts';
@@ -25,6 +26,7 @@ import {terminal} from '../protocol.ts';
 const props = defineProps<{
     store: TransferStore;
     drive: DriveApi;
+    capabilities: Capabilities;
     blocked: boolean;
     verificationFailed: boolean;
 }>();
@@ -275,7 +277,7 @@ function previewFiles(uploads: Upload[]) {
 }
 
 function openResult(u: Upload) {
-    if (props.blocked || replacing.value || refreshing.value) return;
+    if (!props.capabilities.preview || props.blocked || replacing.value || refreshing.value) return;
     const items = previewFiles(rows.value);
     const file = items.find(entry => entry.upload.id === u.id);
     if (!file) return;
@@ -488,11 +490,10 @@ function clearRecord(r: RecordValue) {
     <ElButton v-if="error && !replacing" @click="refresh">重试</ElButton>
     <DataTable v-else :options="options" :loading="replacing" :refreshing="refreshing">
       <template #name="{row}">
-        <FileName v-if="available(row)" :name="row.name" @open="openResult(row)"/>
-        <template v-else>{{ row.name }}</template>
+        <FileName :disabled="!capabilities.preview || !available(row)" :name="row.name" @open="openResult(row)"/>
       </template>
     </DataTable>
-    <PreviewDialog v-if="preview" :initial="preview" :blocked="blocked" @close="preview=undefined"
+    <PreviewDialog v-if="preview" :capabilities="capabilities" :initial="preview" :blocked="blocked" @close="preview=undefined"
                    @unauthorized="drive.client.onUnauthenticated()"/>
     <ElButton v-if="cleanupCandidate" :disabled="store.busy||!supported" @click="clearRecord(cleanupCandidate)">
       释放最早已结束的本地记录名额

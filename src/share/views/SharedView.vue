@@ -2,6 +2,7 @@
 import {computed, ref, shallowRef, watch} from 'vue';
 import {ElButton, ElIcon, ElInput} from 'element-plus';
 import {Document, Download, Folder} from '@element-plus/icons-vue';
+import type {Capabilities} from '../../server/protocol.ts';
 import type {PreviewItem} from '../../preview/navigation.ts';
 import PreviewDialog from '../../preview/components/PreviewDialog.vue';
 import FileName from '../../preview/components/FileName.vue';
@@ -19,14 +20,15 @@ import type {SharedEntry, SharedNode} from '../access.ts';
 import {useVisit} from '../useVisit.ts';
 
 const props = defineProps<{
-    entry: SharedEntry; epoch: number; displayName: string | undefined;
+    capabilities: Capabilities; entry: SharedEntry; epoch: number; displayName: string | undefined;
     drive: DriveApi | null; blocked: boolean; refreshIdentity: () => Promise<void>;
 }>();
-const emit = defineEmits<{quota: [quota: Quota]}>();
+const emit = defineEmits<{unauthorized: []; quota: [quota: Quota]}>();
 const previewDialog = ref<InstanceType<typeof PreviewDialog>>();
 const {visit, previewFile, refreshing, unauthorized, sharerName, path, rows, busy, checking, failure, password, challenge, pagination,
     open, browse, download, downloadFiles, start, login, writing} =
-    useVisit(() => props.entry, () => props.epoch, props.refreshIdentity, () => previewDialog.value?.item);
+    useVisit(() => props.entry, () => props.epoch, props.refreshIdentity, () => previewDialog.value?.item,
+        () => emit('unauthorized'));
 const table = ref<{deselect(ids: ReadonlySet<string>): void}>();
 const saving = shallowRef<SharedNode[]>();
 const downloads = shallowRef<SharedNode[]>([]);
@@ -43,7 +45,7 @@ function openFile(node: SharedNode) {
     if (busy.value || checking.value) return;
     if (node.kind === 'directory') void browse([...path.value, node]);
     else if (props.blocked) notify('请先重新核对账户身份。', 'warning');
-    else preview.value = previewFile(node, file => save([file]));
+    else if (props.capabilities.preview) preview.value = previewFile(node, canSave.value ? file => save([file]) : undefined);
 }
 watch([() => visit.value?.root.id, rows], () => {
     saving.value = undefined;
@@ -52,7 +54,7 @@ watch([() => visit.value?.root.id, rows], () => {
 });
 
 function save(nodes: SharedNode[]) {
-    if (!visit.value || busy.value || checking.value || writing.value) return;
+    if (!canSave.value || !visit.value || busy.value || checking.value || writing.value) return;
     if (props.blocked) {
         notify('请先重新核对账户身份。', 'warning');
         return;
@@ -66,12 +68,13 @@ function selectDownloads(nodes: SharedNode[]) {
     if (!downloads.value.length) notify('所选项目没有可下载的文件。', 'warning');
 }
 
+const canSave = computed(() => props.capabilities.share_save && (!!props.drive || props.capabilities.cookie_login));
 const memberName = computed(() => visit.value?.viewer === 'anonymous' ? undefined : props.displayName);
 const options = computed<TableOptions<SharedNode>>(() => ({
     label: '分享目录', emptyText: '目录为空。', rows: rows.value, pagination: pagination.value,
     actionsWidth: 260,
     bulk: [
-        {label: '保存到我的云盘', run: save, allowGuest: true},
+        ...(canSave.value ? [{label: '保存到我的云盘', run: save, allowGuest: true}] : []),
         {label: '下载所选文件', run: selectDownloads, allowGuest: true}
     ],
     columns: [
@@ -94,7 +97,7 @@ function ancestor(node: SharedNode) {
       <span v-if="memberName">{{ memberName }} 已登录</span>
       <span v-else-if="visit?.viewer==='anonymous'">匿名访问</span>
       <a v-if="memberName || visit?.viewer==='member'" href="#/private/files">进入我的云盘</a>
-      <a v-else href="#/login">登录</a>
+      <a v-else-if="capabilities.cookie_login" href="#/login">登录</a>
     </header>
     <main :aria-busy="busy">
       <section v-if="failure">
@@ -111,10 +114,12 @@ function ancestor(node: SharedNode) {
       <Placeholder v-else-if="!visit" :lines="4"/>
       <section v-else-if="visit.root.kind==='file'" class="file">
         <ElIcon :size="52"><Document/></ElIcon>
-        <h2><FileName :name="visit.root.name" @open="openFile(visit.root)"/></h2>
+        <h2>
+          <FileName :disabled="!capabilities.preview" :name="visit.root.name" @open="openFile(visit.root)"/>
+        </h2>
         <span>{{ formatBytes(visit.root.size!) }}</span>
         <div class="dialog-actions">
-          <ElButton :disabled="!!checking" @click="save([visit.root])">保存到我的云盘</ElButton>
+          <ElButton v-if="canSave" :disabled="!!checking" @click="save([visit.root])">保存到我的云盘</ElButton>
           <ElButton type="primary" :icon="Download" :loading="!!checking" @click="download(visit.root)">下载</ElButton>
         </div>
       </section>
@@ -122,20 +127,22 @@ function ancestor(node: SharedNode) {
         <div class="path">
           <ElIcon><Folder/></ElIcon>
           <DirectoryBreadcrumb :path="path" aria-label="分享路径" @open="ancestor"/>
-          <ElButton :disabled="busy || !!checking || !path.length" @click="save([path.at(-1)!])">保存到我的云盘</ElButton>
+          <ElButton v-if="canSave" :disabled="busy || !!checking || !path.length" @click="save([path.at(-1)!])">保存到我的云盘</ElButton>
           <ElButton :disabled="busy || !!checking" @click="start(path)">刷新分享</ElButton>
         </div>
         <DataTable ref="table" :options="options" :loading="busy" :refreshing="!!checking">
-          <template #name="{row}"><FileName :name="row.name" @open="openFile(row)"/></template>
+          <template #name="{row}">
+            <FileName :disabled="row.kind==='file' && !capabilities.preview" :name="row.name" @open="openFile(row)"/>
+          </template>
           <template #actions="{row}">
-            <ElButton @click="save([row])">保存到我的云盘</ElButton>
+            <ElButton v-if="canSave" @click="save([row])">保存到我的云盘</ElButton>
             <ElButton v-if="row.kind==='directory'" @click="browse([...path, row])">打开目录</ElButton>
             <ElButton v-else :loading="checking===row.id" @click="download(row)">下载</ElButton>
           </template>
         </DataTable>
       </section>
     </main>
-    <PreviewDialog v-if="preview" ref="previewDialog" :initial="preview" :share="entry.key"
+    <PreviewDialog v-if="preview" :capabilities="capabilities" ref="previewDialog" :initial="preview" :share="entry.key"
                    :blocked="blocked || refreshing" @close="preview=undefined" @unauthorized="unauthorized"/>
     <Dialog v-if="askLogin" v-model="askLogin" title="保存到我的云盘" confirm-label="前往登录"
             @confirm="askLogin=false; login()">

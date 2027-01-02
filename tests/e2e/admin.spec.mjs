@@ -1,3 +1,4 @@
+import {publishFiles} from './preview-data.mjs';
 import {formatBytes} from '../../src/components/quantity.ts';
 import {rowAction,closeDialogs} from './actions.mjs';
 import { test, expect, login, notice, adminPassword } from './fixture.mjs';
@@ -14,7 +15,7 @@ const admin = page => page.locator('.admin');
 const memberRow = (page, name = 'member_one') => admin(page).locator('.el-table__body-wrapper tr').filter({ has: page.getByText(name, {exact:true}) });
 async function open(page) {
   const users = page.getByRole('menuitem', { name: '用户管理', exact: true });
-  if (!await users.isVisible()) await page.locator('.sidebar .el-sub-menu__title').click();
+  if (!await users.isVisible()) await page.locator('.sidebar .el-sub-menu__title', {hasText:'管理员管理'}).click();
   await users.click();
   await expect(page.getByRole('heading', { name: '用户管理', exact: true })).toBeVisible();
 }
@@ -693,4 +694,292 @@ test('lost default quota response rechecks the independent resource and does not
   await dialog.getByRole('button',{name:'取消'}).click();
   await expect(admin(page).getByRole('button',{name:'修改默认配额'})).toBeEnabled();
   expect(methods).toEqual(['GET','PUT','GET']);
+});
+
+const recordButton=(page,name)=>page.getByRole('button',{name,exact:true});
+const recordMenu=(page,name)=>page.getByRole('menuitem',{name,exact:true});
+async function recordChoice(page,index,name){
+  await page.locator('.filters .el-select').nth(index).click();
+  await page.getByRole('option',{name,exact:true}).click();
+}
+
+test('activity records show personal and member login details, isolate roles and honor deletion redaction',async({page,site})=>{
+  await login(page,site.origin);
+  const user=await member(page,site);
+  const visitor=await (await site.context()).newPage();
+  await login(visitor,site.origin,user.login,'member-admin-test-password');
+  let auditReads=0;
+  visitor.on('request',r=>{if(r.url().includes('/admin/audit-events'))auditReads++;});
+  const initial=visitor.waitForResponse(r=>r.url().includes('/me/security-events?'));
+  await visitor.getByText('登录与安全',{exact:true}).click();
+  await recordMenu(visitor,'安全记录').click();
+  const received=await initial;
+  expect(received.status()).toBe(200);
+  const hasLogin=(await received.json()).items.some(row=>row.type==='login_succeeded');
+  expect(hasLogin).toBe(true);
+  await expect(visitor.locator('.data-table').getByText('登录成功',{exact:true})).toBeVisible();
+  await expect(visitor.getByText('每页最多 50 项')).toBeVisible();
+  await recordChoice(visitor,0,'登录会话');
+  await recordChoice(visitor,1,'登录成功');
+  const search=visitor.waitForResponse(r=>r.url().includes('/me/security-events?')&&r.url().includes('type=login_succeeded'));
+  await recordButton(visitor,'查询').click();
+  expect(new URL((await search).url()).searchParams.get('category')).toBe('session');
+  await recordButton(visitor,'详情').click();
+  await expect(visitor.locator('dl')).toContainText('登录时 IP');
+  await recordButton(visitor,'返回列表').click();
+  await visitor.goto(site.origin+'/#/admin/audit');
+  await expect(notice(visitor,'此入口仅供管理员使用')).toBeVisible();
+  await expect(recordMenu(visitor,'管理记录')).toHaveCount(0);
+  expect(auditReads).toBe(0);
+  await open(page);
+  await rowAction(page,memberRow(page),'安全记录');
+  const dialog=page.getByRole('dialog',{name:'安全记录'});
+  await expect(dialog).toContainText(user.id);
+  await recordButton(dialog.getByRole('row').filter({hasText:'登录成功'}),'详情').click();
+  await expect(dialog.locator('dl')).toContainText('登录时 IP');
+  await expect(recordButton(dialog,'退出其他所有登录')).toHaveCount(0);
+  await recordButton(dialog,'关闭').click();
+  // Keep the original user row in this tab while another administrator action deletes the member.
+  const path='/api/v1/admin/users/'+user.id;
+  const profile=await request(page,path);
+  await request(page,path+'/deletion','POST',{current_password:adminPassword},profile.etag,202);
+  await rowAction(page,memberRow(page),'安全记录');
+  await recordButton(dialog.getByRole('row').filter({hasText:'登录成功'}),'详情').click();
+  await expect(dialog.locator('dl')).toContainText('Cookie');
+  await expect(dialog.locator('dl')).not.toContainText('登录时 IP');
+  await expect(dialog.locator('dl')).not.toContainText('客户端');
+});
+
+test('activity records filter audit by actor or subject and recover expired cursors after restart',async({page,site})=>{
+  await login(page,site.origin);
+  const actor=(await request(page,'/api/v1/users/me')).body.id;
+  const subject=await member(page,site);
+  await request(page,'/api/v1/admin/invites','POST',{},undefined,201).then(r=>site.secrets.push(r.body.token));
+  await page.locator('.sidebar .el-sub-menu__title', {hasText:'管理员管理'}).click();
+  const initial=page.waitForResponse(r=>r.url().includes('/admin/audit-events?'));
+  let errors=0;
+  page.on('pageerror',()=>errors++);
+  await recordMenu(page,'管理记录').click();
+  const received=await initial;
+  expect(received.status()).toBe(200);
+  expect((await received.json()).items.some(row=>row.type==='user_registered')).toBe(true);
+  try {
+    await expect(page.locator('.data-table').getByText('注册账户',{exact:true})).toBeVisible();
+  } catch(error){
+    const counts=await page.evaluate(()=>({
+      rows:document.querySelectorAll('.data-table tbody tr').length,
+      notices:document.querySelectorAll('.anof-notification').length,
+      heading:document.querySelector('h2')?.textContent==='管理记录',
+      failed:document.body.innerText.includes('读取失败'),
+      loading:document.querySelector('.data-table')?.getAttribute('aria-busy')==='true'
+    }));
+    test.info().annotations.push({type:'safe-failure',description:'Audit diagnostic: '+JSON.stringify({...counts,errors})});
+    throw error;
+  }
+  await page.getByLabel('用户 ID',{exact:true}).fill(subject.id);
+  await recordButton(page,'查询').click();
+  await expect(recordButton(page,'详情')).toHaveCount(1);
+  await recordButton(page,'详情').click();
+  await expect(page.locator('dl')).toContainText('注册流程');
+  await expect(page.locator('dl')).toContainText('邀请 ID');
+  await recordButton(page,'返回列表').click();
+  await page.getByLabel('用户 ID',{exact:true}).fill(actor);
+  await page.getByLabel('每页条数',{exact:true}).fill('1');
+  await recordChoice(page,0,'邀请');
+  await recordButton(page,'查询').click();
+  await expect(page.getByText('每页最多 1 项')).toBeVisible();
+  await expect(recordButton(page,'下一页')).toBeEnabled();
+  const calls=[];
+  page.on('response',r=>{
+    if(!r.url().includes('/admin/audit-events?'))return;
+    const q=new URL(r.url()).searchParams;
+    calls.push([r.status(),q.has('cursor'),q.get('limit'),q.get('category'),q.get('user_id')===actor]);
+  });
+  await recordButton(page,'下一页').click();
+  await expect(recordButton(page,'上一页')).toBeEnabled();
+  await recordMenu(page,'刷新页面').click();
+  await expect(recordButton(page,'下一页')).toBeEnabled();
+  await site.restart();
+  await recordButton(page,'下一页').click();
+  await expect.poll(()=>calls.length).toBe(4);
+  expect(calls).toEqual([200,200,400,200].map((status,i)=>[status,i%2===0,'1','invitation',true]));
+  await expect(recordButton(page,'上一页')).toBeDisabled();
+  await page.getByLabel('用户 ID',{exact:true}).fill(crypto.randomUUID());
+  await recordButton(page,'查询').click();
+  await expect(page.getByText('没有符合条件的记录。')).toBeVisible();
+});
+
+const statsPath='/api/v1/admin/storage/statistics';
+const statsTab=(page,label='存储统计')=>page.getByRole('tab',{name:label,exact:true});
+const statisticsPanel=page=>page.getByRole('tabpanel',{name:'存储统计'});
+const statValue=(page,label)=>statisticsPanel(page).getByText(label,{exact:true}).locator('xpath=following-sibling::dd[1]');
+async function openResources(page){
+  await expect(page.locator('.account-facts')).toHaveAttribute('aria-busy','false');
+  await page.locator('.sidebar .el-sub-menu__title', {hasText:'管理员管理'}).click();
+  const [overview,quota]=await Promise.all([
+    page.waitForResponse(r=>r.url().endsWith('/admin/overview')),
+    page.waitForResponse(r=>r.url().includes('/admin/spaces/') && r.url().endsWith('/quota')),
+    recordMenu(page,'资源管理').click()
+  ]);
+  expect([overview.status(),quota.status()]).toEqual([200,200]);
+  await expect(admin(page).getByText('传输采样时间').locator('xpath=following-sibling::dd[1]')).toHaveText(/[0-9]/u);
+}
+async function readStats(page,enter=false){
+  const reading=page.waitForResponse(r=>r.url().endsWith(statsPath));
+  if(enter)await statsTab(page).click();
+  else await recordMenu(page,'刷新页面').click();
+  const response=await reading;
+  expect(response.status()).toBe(200);
+  await expect(recordMenu(page,'刷新页面')).toHaveAttribute('aria-disabled','false');
+  await expect(statValue(page,'快照时间')).toHaveText(/[0-9]/u);
+  await expect(statisticsPanel(page).locator('tbody tr')).toHaveCount(3);
+  // Read the actual displayed totals, without a second API call or a cached response body.
+  return statisticsPanel(page).evaluate(panel=>{
+    const fields=Object.fromEntries([...panel.querySelectorAll('dt')].map(dt=>[dt.textContent,dt.nextElementSibling.textContent]));
+    const bytes=value=>value.match(/（(\d+) 字节）/u)[1];
+    const trees=[...panel.querySelectorAll('tbody tr')].map(row=>{
+      const [,files,directories,size]=[...row.querySelectorAll('td')].map(cell=>cell.textContent.trim());
+      return {files,directories,logical_bytes:bytes(size)};
+    });
+    return {live:trees[0],trash:trees[1],unique_objects:fields['唯一对象数'],extra_references:fields['额外引用数'],
+      retained_bytes:bytes(fields['保留量']),saved_bytes:bytes(fields['节省空间']),unique_bytes:bytes(fields['唯一原文大小']),
+      shared_objects:fields['共享对象数'],envelope_bytes:bytes(fields['加密封装开销']),index_bytes:bytes(fields['索引开销']),
+      reserved_bytes:bytes(fields['物理预留量'])};
+  });
+}
+
+test('storage statistics distinguish copies, independent uploads, trash, purge and physical reservations',async({page,site})=>{
+  await login(page,site.origin);
+  const space=(await request(page,'/api/v1/spaces')).body.items.find(s=>s.kind==='private');
+  const parent={space_id:space.id,parent_id:space.root_node_id};
+  const nodes=await publishFiles(page,space,{'original.bin':'12345678'});
+  const original='/api/v1/nodes/'+nodes['original.bin'];
+  let reads=0,overviews=0;
+  page.on('request',r=>{
+    if(r.url().endsWith(statsPath))reads++;
+    if(r.url().endsWith('/admin/overview'))overviews++;
+  });
+  await openResources(page);
+  await statsTab(page,'空间管理').click();
+  expect(reads).toBe(0);
+  const first=await readStats(page,true);
+  expect(first.live).toEqual({files:'1',directories:'0',logical_bytes:'8'});
+  const encrypted=process.env.ANOF_TEST_CONTENT==='encrypted';
+  for(const field of ['envelope_bytes','index_bytes'])expect(BigInt(first[field])>0n).toBe(encrypted);
+  expect(BigInt(first.retained_bytes)).toBe(8n+BigInt(first.envelope_bytes)+BigInt(first.index_bytes));
+  const folder=await request(page,'/api/v1/nodes','POST',{...parent,name:'folder'},undefined,201);
+  const source=await request(page,original);
+  await request(page,original+'/copy','POST',{...parent,parent_id:folder.body.id,name:'copy.bin'},source.etag,201);
+  const copy=await readStats(page);
+  expect(copy.live.logical_bytes).toBe('16');
+  expect(copy.retained_bytes).toBe(first.retained_bytes);
+  expect(copy.shared_objects).toBe('1');
+  expect(copy.extra_references).toBe('1');
+  await expect(statValue(page,'节省空间')).toContainText('（8 字节）');
+  await publishFiles(page,space,{'same.bin':'12345678'});
+  const duplicate=await readStats(page);
+  expect(duplicate.unique_objects).toBe('2');
+  expect(duplicate.unique_bytes).toBe('16');
+  expect(duplicate.saved_bytes).toBe('8');
+  expect(BigInt(duplicate.retained_bytes)).toBe(BigInt(first.retained_bytes)*2n);
+  const folderPath='/api/v1/nodes/'+folder.body.id;
+  const removed=await request(page,folderPath,'DELETE',undefined,(await request(page,folderPath)).etag);
+  const trash=await readStats(page);
+  expect(trash.trash).toEqual({files:'1',directories:'1',logical_bytes:'8'});
+  expect(trash.retained_bytes).toBe(duplicate.retained_bytes);
+  await expect(statisticsPanel(page).getByRole('row').filter({hasText:'合计'})).toContainText('（24 字节）');
+  await request(page,'/api/v1/trash/'+removed.body.id,'DELETE',undefined,removed.etag,204);
+  const purged=await readStats(page);
+  expect(purged.extra_references).toBe('0');
+  expect(purged.saved_bytes).toBe('0');
+  expect(purged.shared_objects).toBe('0');
+  expect(purged.retained_bytes).toBe(duplicate.retained_bytes);
+  const upload=await request(page,'/api/v1/uploads','POST',{...parent,name:'partial.bin',length:'10',client_upload_id:crypto.randomUUID()},undefined,201);
+  expect(await page.evaluate(async id=>(await fetch('/api/v1/uploads/'+id,{method:'PATCH',
+    headers:{'X-ANOF-Request':'1','Upload-Offset':'0','Content-Type':'application/offset+octet-stream'},body:new Blob(['abcd'])})).status,upload.body.id)).toBe(204);
+  const active=await readStats(page);
+  await expect(statValue(page,'活动上传数')).toHaveText('1');
+  await expect(statValue(page,'已确认量')).toContainText('（4 字节）');
+  await expect(statValue(page,'未写入量')).toContainText('（6 字节）');
+  expect(BigInt(active.reserved_bytes)>10n).toBe(encrypted);
+  await expect(statValue(page,'物理预留量')).toContainText('（'+active.reserved_bytes+' 字节）');
+  expect(reads).toBe(6);
+  expect(overviews).toBe(1);
+  await statsTab(page,'空间管理').click();
+  await expect(admin(page).getByText('唯一对象数')).toHaveCount(0);
+  const budget=page.waitForResponse(r=>r.url().endsWith('/admin/storage')&&r.request().method()==='GET');
+  await recordButton(page,'修改内容预算').click();
+  expect((await budget).headers().etag).toBeTruthy();
+});
+
+test('storage statistics cancel late reads, expose query IDs, recover manually and clear on identity loss',async({page,site})=>{
+  const requestId=crypto.randomUUID();
+  // Hold delivery of a real response at the fetch boundary. The server and browser can finish the read.
+  await page.addInitScript(({statsPath,requestId})=>{
+    const original=window.fetch;
+    window.statsReads=0;
+    window.fetch=async(path,init)=>{
+      if(path!==statsPath)return original(path,init);
+      const attempt=++window.statsReads;
+      if(attempt===1){
+        const response=await original(path,init);
+        const data=await response.arrayBuffer();
+        window.statsSignal=init.signal;
+        await new Promise(resolve=>{window.releaseStats=resolve;});
+        return new Response(data,{status:response.status,headers:response.headers});
+      }
+      if(attempt<4){
+        const code=attempt===2?'QUERY_LIMIT_EXCEEDED':'TEMPORARILY_UNAVAILABLE';
+        return Response.json({error:{request_id:requestId,message:'Busy',details:{},code}},{status:503});
+      }
+      return original(path,init);
+    };
+  },{statsPath,requestId});
+  await login(page,site.origin);
+  await openResources(page);
+  try {
+    await statsTab(page).click();
+    await expect.poll(()=>page.evaluate(()=>!!window.releaseStats)).toBe(true);
+    await expect(recordMenu(page,'刷新页面')).toHaveAttribute('aria-disabled','true');
+    await expect(statisticsPanel(page).locator('.el-skeleton').first()).toBeVisible();
+    await statsTab(page,'传输管理').click();
+    await expect(admin(page).getByText('唯一对象数')).toHaveCount(0);
+    await expect(recordMenu(page,'刷新页面')).not.toHaveAttribute('aria-disabled','true');
+    expect(await page.evaluate(()=>window.statsSignal.aborted)).toBe(true);
+  } finally { await page.evaluate(()=>window.releaseStats?.()); }
+  await statsTab(page).click();
+  const alert=statisticsPanel(page).getByRole('alert');
+  await expect(alert).toContainText(requestId);
+  await expect(statisticsPanel(page).locator('dd')).toHaveCount(0);
+  expect(await page.evaluate(()=>window.statsReads)).toBe(2);
+  await recordMenu(page,'刷新页面').click();
+  await expect(alert).toContainText('服务暂不可用');
+  await expect(alert).not.toContainText(requestId);
+  await readStats(page);
+  expect(await page.evaluate(()=>window.statsReads)).toBe(4);
+  await request(page,'/api/v1/auth/session','DELETE',undefined,undefined,204);
+  await recordMenu(page,'刷新页面').click();
+  await expect(page.getByRole('heading',{name:'登录',exact:true})).toBeVisible();
+  await expect(page.getByText('唯一对象数')).toHaveCount(0);
+});
+
+test('storage statistics stay absent when the capability is off',async({page,site})=>{
+  let reads=0;
+  page.on('request',r=>{if(r.url().endsWith(statsPath))reads++;});
+  await page.addInitScript(()=>{
+    const original=window.fetch;
+    window.fetch=async(path,init)=>{
+      const response=await original(path,init);
+      if(path!=='/api/v1/server/info')return response;
+      const info=await response.json();
+      info.capabilities.storage_statistics=false;
+      return Response.json(info);
+    };
+  });
+  await login(page,site.origin);
+  await openResources(page);
+  await expect(statsTab(page,'分享管理')).toBeVisible();
+  await expect(statsTab(page)).toHaveCount(0);
+  await statsTab(page,'空间管理').click();
+  expect(reads).toBe(0);
 });

@@ -71,6 +71,7 @@ test('invitation registration requires separate login; password revokes session'
   await login(page, site.origin, 'member_one', password);
   const oldSession = (await context.cookies()).find(c => c.name === '__Host-anof_session');
   site.secrets.push(oldSession.value);
+  await page.getByText('登录与安全',{exact:true}).click();
   await page.getByRole('menuitem', { name: '修改密码' }).click();
   await page.getByLabel('当前密码', { exact: true }).fill(password);
   await page.getByLabel('新密码', { exact: true }).fill(next);
@@ -262,7 +263,9 @@ test('anonymous form drafts survive controlled revalidation and navigation erase
 });
 
 test('real session loss clears a partially filled security form on identity revalidation',async({page,context,site})=>{
- await login(page,site.origin);await page.getByRole('menuitem',{name:'修改密码',exact:true}).click();
+ await login(page,site.origin);
+ await page.getByText('登录与安全',{exact:true}).click();
+ await page.getByRole('menuitem',{name:'修改密码',exact:true}).click();
  const password=page.getByLabel('当前密码',{exact:true});await password.fill('discard-on-expiry');await password.evaluate(node=>{window.expiredDraft=node;});
  await context.clearCookies();
  await page.evaluate(()=>{Object.defineProperty(document,'visibilityState',{configurable:true,value:'visible'});document.dispatchEvent(new Event('visibilitychange'));Reflect.deleteProperty(document,'visibilityState');});

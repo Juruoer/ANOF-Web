@@ -16,6 +16,7 @@ export interface Column<T> {
 }
 
 export interface TablePagination {
+    pageSize?: number;
     hasPrevious: boolean;
     hasNext: boolean;
 

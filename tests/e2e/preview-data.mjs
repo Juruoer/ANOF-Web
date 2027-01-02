@@ -64,3 +64,17 @@ export function silence(seconds=6){
 }
 export const video=Buffer.from('GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAL5EU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHWTbuMU6uEElTDZ1OsggEnTbuMU6uEHFO7a1OsggLj7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsCrXsYMPQkBNgIxMYXZmNjEuMS4xMDBXQYxMYXZmNjEuMS4xMDBEiYhAt3AAAAAAABZUrmvMrgEAAAAAAABD14EBc8WIo45PY/nL4NWcgQAitZyDdW5kiIEAhoVWX1ZQOYOBASPjg4QdzWUA4JSwgUC6gTCagQJVsIhVt4ECVbiBAhJUw2f+c3OfY8CAZ8iZRaOHRU5DT0RFUkSHjExhdmY2MS4xLjEwMHNz2WPAi2PFiKOOT2P5y+DVZ8ikRaOHRU5DT0RFUkSHl0xhdmM2MS4zLjEwMCBsaWJ2cHgtdnA5Z8ihRaOIRFVSQVRJT05Eh5MwMDowMDowNi4wMDAwMDAwMDAAH0O2dUEV54EAo66BAACAgkmDQgAD8AL2ADgkHBhCAAAwcAAAfJBD//fsA3//1gg//76OOebcduWAo5OBAfQAhgBAkpwASUAAAyAAAFRwo5OBA+gAhgBAkpwASsAAAyAAAFRwo5OBBdwAhgBAkpwAScAAAyAAAFRwo5OBB9AAhgBAkpwASKAAAyAAAFRwo5OBCcQAhgBAkpwAR4AAAyAAAFRwo6OBC7gAhgBAkpwARuAAA2AAAAEz//+1HAAAR///m0f//+5CAKOTgQ2sAIYAQJKcAEZAAAMgAABUcKOTgQ+gAIYAQJKcAEXAAAMgAABUcKOTgRGUAIYAQJKcAEVAAAMgAABUcKOTgROIAIYAwJKcAEEAAAMgAABUcB9DtnWZ54IVfKOTgQAAAIYAQJKcAETgAAMgAABUcBxTu2uRu4+zgQC3iveBAfGCAarwgQM=','base64');
 export const pixel=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64');
+
+// Structurally identified tracks without decodable samples exercise native-player fallback.
+export function movieContainer(brand, padding=0){
+  function box(type,...parts){
+    const header=Buffer.alloc(8);
+    const result=Buffer.concat([header,...parts]);
+    result.writeUInt32BE(result.length);
+    result.write(type,4);
+    return result;
+  }
+  const track=type=>box('trak',box('mdia',box('hdlr',Buffer.alloc(8),Buffer.from(type),Buffer.alloc(12))));
+  return Buffer.concat([box('ftyp',Buffer.from(brand),Buffer.alloc(4)),box('mdat',Buffer.alloc(40000)),
+    box('moov',track('soun'),box('free',Buffer.alloc(padding)),track('vide'))]);
+}

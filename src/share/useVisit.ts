@@ -6,7 +6,7 @@ import {notify} from '../components/notifications.ts';
 import {accessFailure, SharedAccess, type SharedEntry, type SharedNode, type Visit} from './access.ts';
 
 export function useVisit(entry: () => SharedEntry, epoch: () => number, refreshIdentity: () => Promise<void>,
-                         currentPreview: () => PreviewItem | undefined) {
+                         currentPreview: () => PreviewItem | undefined, invalidateIdentity: () => void) {
     const visit = shallowRef<Visit>();
     const password = ref(''), challenge = ref(false), failure = ref('');
     const challengeName = ref('');
@@ -37,6 +37,8 @@ export function useVisit(entry: () => SharedEntry, epoch: () => number, refreshI
     function fail(error: unknown) {
         reset();
         failure.value = accessFailure(error);
+        // Share requests use a separate client. Propagate account rejection to the app as well.
+        if (error instanceof ApiError && error.status === 401) invalidateIdentity();
     }
 
     async function browse(target: SharedNode[], cursor?: string, history: (string | undefined)[] = []) {
@@ -114,7 +116,7 @@ export function useVisit(entry: () => SharedEntry, epoch: () => number, refreshI
         void open(previousPath);
     }
 
-    function previewFile(file: SharedNode, save: (file: SharedNode) => void) {
+    function previewFile(file: SharedNode, save?: (file: SharedNode) => void) {
         const parent = path.value.at(-1);
         return previewItem<SharedNode>({
             read: (cursor, signal) => api.children(parent!.id, cursor, signal),
@@ -125,7 +127,7 @@ export function useVisit(entry: () => SharedEntry, epoch: () => number, refreshI
                 currentCursor = page.cursor;
                 next.value = page.next_cursor;
             },
-            action: node => ({label: '保存到我的云盘', run: () => save(node)}),
+            action: node => save ? {label: '保存到我的云盘', run: () => save(node)} : undefined,
             download: node => { void download(node); }
         }, {items: parent ? rows.value : [file], cursor: currentCursor, previous: previous.value, next_cursor: next.value}, file);
     }

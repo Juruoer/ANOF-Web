@@ -25,7 +25,7 @@ Web 测试分为 Node 单元测试和真实浏览器测试。修改上传恢复�
 | [deletion-batch.test.mjs](tests/unit/deletion-batch.test.mjs)、[deletion-tasks.test.mjs](tests/unit/deletion-tasks.test.mjs) | 注销身份转换、逐项回执、按原 ID 核对、状态筛选、游标失效和迟到读取 |
 | [share.test.mjs](tests/unit/share.test.mjs) | 分享字段与密码规则、创建结果未知时按键核对、同名分享按 ID 匹配、整页删除合并通知 |
 | [access.test.mjs](tests/unit/access.test.mjs) | 链接片段清理、访客响应字段白名单、访问凭据隔离、遮掩名称、账户失效、保存回执及未知结果核对、限流 |
-| [preview.test.mjs](tests/unit/preview.test.mjs) | 预览路径、类型与版本、分段读取、UTF-8 截断、图片和封面限制、跨页导航与 Markdown 链接 |
+| [preview.test.mjs](tests/unit/preview.test.mjs) | 预览路径、类型与版本、分段读取、UTF-8 与 UTF-16 边界、媒体退避与取消、图片和封面限制、跨页导航与 Markdown 链接 |
 | [drive.test.mjs](tests/unit/drive.test.mjs) | 文件与回收站解码、权限、分页、目录复制及未知结果核对、发布后节流刷新和视图切换 |
 | [admin.test.mjs](tests/unit/admin.test.mjs) | 管理员范围、额度和存储统计、邀请码寿命、回看和单项及批量删除的响应校验、条件更新及身份销毁 |
 | [policies.test.mjs](tests/unit/policies.test.mjs) | 方向和账户绑定、有效并发、默认速率与显式零值、登记计数、资源分组部分成功和冲突核对 |
@@ -33,6 +33,10 @@ Web 测试分为 Node 单元测试和真实浏览器测试。修改上传恢复�
 | [browse.test.mjs](tests/unit/browse.test.mjs) | 不透明游标、短页仍有下一页、排序字段白名单、按服务器时间判断邀请状态 |
 | [presentation.test.mjs](tests/unit/presentation.test.mjs) | 密码字符与长度边界、注册错误汇总、精确容量、通知合并及菜单执行时的准入 |
 | [static-boundary.test.mjs](tests/unit/static-boundary.test.mjs) | Vite 的 API/health 拒绝、Host/CORS 和源码文件隔离 |
+| [sessions.test.mjs](tests/unit/sessions.test.mjs) | 当前登录、来源字段和撤销接口 |
+| [activity.test.mjs](tests/unit/activity.test.mjs) | 安全与管理事件、筛选日期、详情和游标 |
+| [statistics.test.mjs](tests/unit/statistics.test.mjs) | 大整数、逻辑大小、对象引用、保留量及上传预留 |
+| [server.test.mjs](tests/unit/server.test.mjs) | 服务器能力标识、无凭据查询、失败后重新查询和会话接口的身份检查 |
 | [test-reporting.test.mjs](tests/unit/test-reporting.test.mjs) | 错误脱敏后保留失败与位置，不残留凭据文本 |
 
 这里的 fake API、记录存储和 Worker 用于精确控制失败时机与计数。真实 SHA-256、IDB 结构和跨标签页竞争仍需下一层验证。
@@ -41,7 +45,7 @@ Web 测试分为 Node 单元测试和真实浏览器测试。修改上传恢复�
 
 ## 准备隔离浏览器环境
 
-浏览器验收使用 [README 指定版本的 ANOF](README.md#anof-web) 可执行文件、nginx、OpenSSL、NSS certutil、Python 3 以及锁定的 Chromium Headless Shell、Firefox 和 Linux 运行库。夹具每次初始化独立测试实例，并核对实例及数据库格式均为 13，页面始终从同一 HTTPS 地址读取本次构建的 dist 和 API。请为夹具提供可执行文件路径，避免使用已有用户实例。
+浏览器验收使用与[测试夹具](tests/e2e/server.py)要求一致的 ANOF 可执行文件、nginx、OpenSSL、NSS certutil、Python 3 以及锁定的 Chromium Headless Shell、Firefox 和 Linux 运行库。夹具每次初始化独立测试实例，并核对实例及数据库格式均为 15，页面始终从同一 HTTPS 地址读取本次构建的 dist 和 API。请为夹具提供可执行文件路径，避免使用已有用户实例。
 
 需要下载测试浏览器时，先安排缓存和解压空间，再明确执行下面的安装命令；正常 Web 构建不会触发它：
 
@@ -82,7 +86,7 @@ export ANOF_TEST_CERTUTIL=/absolute/path/to/certutil
 `ANOF_TEST_CONTENT` 默认是 `plain`。需要验证加密内容时，先完成默认模式的全量测试并留存摘要，再用同一份 dist 执行以下专项测试。这里的明文和加密指实例的内容存储，两种模式下浏览器都使用 HTTPS。
 
 ```sh
-filter='administrator manages private|real Worker zero|unknown PATCH persists|paused uploads resume after reload|guest password retry|share save |preview |upload history previews'
+filter='administrator manages private|real Worker zero|unknown PATCH persists|paused uploads resume after reload|guest password retry|share save |preview |upload history previews|storage statistics'
 ANOF_TEST_CONTENT=encrypted ./scripts/npm.sh run test:e2e -- --project=chromium --grep "$filter"
 # 留存 Chromium 摘要后再单独运行同一组 Firefox 用例
 ANOF_TEST_CONTENT=encrypted ./scripts/npm.sh run test:e2e -- --project=firefox --no-deps --grep "$filter"
@@ -104,12 +108,14 @@ ANOF_TEST_CONTENT=encrypted ./scripts/npm.sh run test:e2e -- --project=firefox -
 
 | 文件 | 浏览器边界 |
 | --- | --- |
+| [sessions.spec.mjs](tests/e2e/sessions.spec.mjs) | 登录与安全子菜单、Cookie 与 Bearer 并存、当前登录保护、退出其他登录、404 与丢失回执、功能关闭 |
+| [server.spec.mjs](tests/e2e/server.spec.mjs) | 能力查询与身份复验并行、已有 Cookie 时省略凭据、手动重查、登录来源、能力缺失时的菜单与直接路由 |
 | [share.spec.mjs](tests/e2e/share.spec.mjs) | 文件和目录分享、同一节点多条链接、密码展示、剪贴板失败、撤销与批量删除、创建回执丢失、隐藏页面与迟到回看 |
 | [access.spec.mjs](tests/e2e/access.spec.mjs) | 密码输入前的账户核对、匿名和登录访问、密码重试、地址清理、Cookie 路径隔离、重启、目录分页、移出范围、下载与撤销后的 Range、跨页上传和未知登出、登录后保存当前子树、部分成功与回执丢失、切换账户和跨页预览 |
-| [preview.spec.mjs](tests/e2e/preview.spec.mjs) | 按需预览、上传历史、Markdown 安全与代码高亮、语法模块失败、文本截断、图片变换、封面、原生播放和资源释放 |
-| [preview-resources.spec.mjs](tests/e2e/preview-resources.spec.mjs) | 受保护响应、伪装格式、UTF-8 与 UTF-16 LE 的 HEAD 结果、分享范围与计数、仅余一个下载名额时拖动和重试、会话失效及迟到响应 |
+| [preview.spec.mjs](tests/e2e/preview.spec.mjs) | 按需预览、上传历史、Markdown 安全与代码高亮、语法模块失败、文本截断、图片变换、封面、倍速与音量、全屏标题栏、受控重连与资源释放 |
+| [preview-resources.spec.mjs](tests/e2e/preview-resources.spec.mjs) | 受保护响应、伪装格式、UTF-8 与 UTF-16 LE 的 HEAD 结果、分享范围与计数、下载并发耗尽后自动恢复、拖动和关闭、会话失效及迟到响应 |
 | [account.spec.mjs](tests/e2e/account.spec.mjs) | 私有 CA、实际 Cookie、登录注册改密登出、身份冲突、未知登出与生命周期门控、未变身份下的草稿/焦点保留和临时失败准入 |
-| [admin.spec.mjs](tests/e2e/admin.spec.mjs) | 账户资料、新用户配额、概况轮询与用户默认速率、禁用账户的正确密码和错误密码提示、管理员单人及批量注销、验密拒绝、受理响应丢失后的核对、任务列表及批量撤邀；邀请创建、查看和删除、停用账户的会话失效、管理额度、私有数据隔离、分页、秘密清理与普通表单草稿保留 |
+| [admin.spec.mjs](tests/e2e/admin.spec.mjs) | 账户资料、新用户配额、概况轮询与用户默认速率、禁用账户的正确密码和错误密码提示、成员安全记录、管理记录筛选与分页、存储统计、管理员单人及批量注销、验密拒绝、受理响应丢失后的核对、任务列表及批量撤邀；邀请创建、查看和删除、停用账户的会话失效、管理额度、私有数据隔离、分页、秘密清理与普通表单草稿保留 |
 | [desktop.spec.mjs](tests/e2e/desktop.spec.mjs) | Vue 桌面布局、注册错误汇总、密码确认、当前页三态选择、祖先路径、部分批量失败、容量与 CSP、同页复用摘要续传、删除终态记录、批量恢复和清除、祖先改名后的原路径恢复；保存不含秘密的界面截图 |
 | [admission.spec.mjs](tests/e2e/admission.spec.mjs) | 账户与实例登记限额、分次追加 18 个文件、刷新丢弃待登记项、限速暂停与并发补位、优先按钮、进度条对齐和队列顺序 |
 | [refinement.spec.mjs](tests/e2e/refinement.spec.mjs) | 一次选择 18 个文件并核对面板与历史、单并发下的优先调度、批量暂停和继续、取消遇到发布完成、用户批量禁用 |
@@ -120,6 +126,8 @@ ANOF_TEST_CONTENT=encrypted ./scripts/npm.sh run test:e2e -- --project=firefox -
 受控延迟用例延后目录响应，检查表头、五行占位和 `aria-hidden`，验证刷新保留旧行、失败退出加载以及重读恢复。资源对话框在读取期间关闭后，旧结果不能覆盖新草稿。手动复查时，可在浏览器开发者工具中给请求增加约 800 毫秒延迟，依次打开空目录、翻页、刷新和取消弹窗。恢复正常网络后检查快速读取是否闪烁。
 
 预览测试使用小型图片、音视频及文本样本。检查预览 HEAD 与分段 GET 的状态、类型、ETag 和范围，确认关闭后释放媒体源与下载名额。拖动进度时，浏览器可能先发新请求再取消旧请求，测试同时检查已有附件仍能完成。仅比较样本的请求顺序和计数，不能推断所有浏览器都支持相同编码。受控模块加载失败用于检查页面能否继续显示代码原文。
+
+真实并发用例先让两个附件占满账户额度，确认媒体请求收到 429，再终止一个附件，验证无需点击“重试”即可读取音频。另一用例注入媒体错误事件和单次探测拒绝，检查最后一次跳转、播放意图、倍速和关闭后的探测取消。受控事件无法证明实际视频跳转时所有旧流都会及时释放。分享文本用例检查 UTF-16 BE 的 HEAD 200、GET 206 与渲染结果，失败诊断只保留方法、状态和相对创建时间。
 
 分享测试使用临时链接，检查地址栏中的令牌已移除、兑换请求的来源和身份、密码错误后的重试及服务重启后的访问失效。受控可见性事件只验证指定回调。在 WSL 中，夹具等测试分享创建满 10 秒再打开，降低时钟回拨对授权时间检查的干扰。准备时间计入原用例期限，不重试兑换。若兑换或读取子目录出现 404，保留状态码及相对创建时间，区分链接失效与测试环境时钟回拨。不得输出原始链接、Cookie、密码或请求体。
 

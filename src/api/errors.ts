@@ -9,7 +9,9 @@ export class ApiError extends Error {
 
     readonly sharerMaskedName: string | undefined;
 
-    constructor(kind: FailureKind, status = 0, code = '', reason = '', sharerMaskedName?: string) {
+    readonly requestId: string | undefined;
+
+    constructor(kind: FailureKind, status = 0, code = '', reason = '', sharerMaskedName?: string, requestId?: string) {
         super(kind);
         this.name = 'ApiError';
         this.kind = kind;
@@ -17,6 +19,7 @@ export class ApiError extends Error {
         this.code = code;
         this.reason = reason;
         this.sharerMaskedName = sharerMaskedName;
+        this.requestId = requestId;
     }
 }
 
